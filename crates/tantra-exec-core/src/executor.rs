@@ -17,6 +17,7 @@ use crate::bracket::{
 };
 use crate::decimal::quantity_to_u32_exact;
 use crate::error::BrokerError;
+use crate::margin::BasketMarginEstimate;
 use crate::tag::OrderTag;
 use crate::types::{BrokerHealth, BrokerMargins, BrokerPosition, OrderSnapshot, ProductType};
 
@@ -168,6 +169,17 @@ pub trait BrokerExecutor: Send + Sync {
         let _ = self;
         Err(BrokerError::InvalidRequest(
             "fetch_margins is not implemented by this broker adapter".into(),
+        ))
+    }
+
+    /// Preview the margin a basket of orders would block, including spread benefit.
+    async fn estimate_basket_margin(
+        &self,
+        orders: &[OrderRequest],
+    ) -> Result<BasketMarginEstimate, BrokerError> {
+        let _ = (self, orders);
+        Err(BrokerError::InvalidRequest(
+            "estimate_basket_margin is not implemented by this broker adapter".into(),
         ))
     }
 
@@ -339,6 +351,13 @@ impl<T: BrokerExecutor + ?Sized> BrokerExecutor for Arc<T> {
         (**self).fetch_margins().await
     }
 
+    async fn estimate_basket_margin(
+        &self,
+        orders: &[OrderRequest],
+    ) -> Result<BasketMarginEstimate, BrokerError> {
+        (**self).estimate_basket_margin(orders).await
+    }
+
     async fn get_order_status(&self, order_id: &str) -> Result<OrderStatus, BrokerError> {
         (**self).get_order_status(order_id).await
     }
@@ -415,6 +434,13 @@ impl<E: BrokerExecutor> BrokerExecutor for RiskGatedExecutor<E> {
 
     async fn fetch_margins(&self) -> Result<BrokerMargins, BrokerError> {
         self.inner.fetch_margins().await
+    }
+
+    async fn estimate_basket_margin(
+        &self,
+        orders: &[OrderRequest],
+    ) -> Result<BasketMarginEstimate, BrokerError> {
+        self.inner.estimate_basket_margin(orders).await
     }
 
     async fn get_order_status(&self, order_id: &str) -> Result<OrderStatus, BrokerError> {

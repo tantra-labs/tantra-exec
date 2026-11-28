@@ -21,7 +21,9 @@ pub mod bracket;
 pub mod decimal;
 pub mod error;
 pub mod executor;
+pub mod margin;
 pub mod ratelimit;
+pub mod sequencing;
 pub mod sim;
 pub mod stream;
 pub mod tag;
@@ -40,10 +42,12 @@ pub use executor::{
     BrokerExecutor, IcebergOrderExecutor, MockBrokerExecutor, RiskGatedExecutor,
     validate_native_legs,
 };
+pub use margin::BasketMarginEstimate;
 pub use ratelimit::{
     BrokerRateCatalog, RateLimitedBroker, RateLimiterConfig, RequestPriority,
     TokenBucketRateLimiter,
 };
+pub use sequencing::sequence_hedged_spread_legs;
 pub use sim::SimExecutionPort;
 pub use stream::{
     BrokerExecutionEvent, ChannelExecutionStream, ExecutionEventSink, ExecutionStream,

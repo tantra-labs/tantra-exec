@@ -13,10 +13,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 
-use tantra_core::{Bar, Money, OrderAck, OrderRequest, OrderStatus, Price, Quantity, Tick};
+use tantra_core::{
+    Bar, Money, OrderAck, OrderRequest, OrderSide, OrderStatus, OrderType, Price, Quantity, Tick,
+};
 use tantra_exec_core::{
-    BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition, OrderSnapshot,
-    OrderTag, PositionSide, ProductType,
+    BasketMarginEstimate, BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition,
+    OrderSnapshot, OrderTag, PositionSide, ProductType,
 };
 
 use crate::lifecycle::OrderState;
@@ -29,12 +31,29 @@ pub struct PaperExchangeExecutor {
     exchange: Arc<Mutex<PaperExchange>>,
 }
 
+fn poisoned<T>(_: std::sync::PoisonError<T>) -> BrokerError {
+    BrokerError::InvalidRequest("paper exchange lock poisoned".into())
+}
+
 impl PaperExchangeExecutor {
     /// Wrap an exchange into a shared executor.
     pub fn new(exchange: PaperExchange) -> Self {
         Self {
             exchange: Arc::new(Mutex::new(exchange)),
         }
+    }
+
+    /// Credit an external deposit (SIP contribution) at the caller-supplied time.
+    pub fn deposit_cash(
+        &self,
+        amount: Money,
+        now: DateTime<Utc>,
+        reference: impl Into<String>,
+    ) -> Result<Money, BrokerError> {
+        let mut exchange = self.exchange.lock().map_err(poisoned)?;
+        exchange
+            .deposit_cash(amount, now, reference)
+            .map_err(|e| BrokerError::InvalidRequest(e.to_string()))
     }
 
     /// Access the shared exchange handle.
@@ -233,6 +252,54 @@ impl BrokerExecutor for PaperExchangeExecutor {
             used_margin: Money::inr(Decimal::ZERO),
             collateral: Money::inr(Decimal::ZERO),
         })
+    }
+
+    async fn estimate_basket_margin(
+        &self,
+        orders: &[OrderRequest],
+    ) -> Result<BasketMarginEstimate, BrokerError> {
+        let exchange = self.exchange.lock().map_err(poisoned)?;
+        let mut positions = exchange.positions().clone();
+        let mut per_leg = Vec::with_capacity(orders.len());
+        let mut total = Decimal::ZERO;
+        for order in orders {
+            let price = match &order.order_type {
+                OrderType::Limit(p) | OrderType::StopLoss(p) => *p,
+                OrderType::StopLimit { limit, .. } => *limit,
+                OrderType::Market => exchange
+                    .last_prices
+                    .get(&order.instrument)
+                    .copied()
+                    .ok_or_else(|| {
+                        BrokerError::InvalidRequest(format!(
+                            "no reference price for {}",
+                            order.instrument
+                        ))
+                    })?,
+            };
+            let qty = order.quantity.value();
+            let position = positions.entry(order.instrument.clone()).or_default();
+            let margin = match order.side {
+                OrderSide::Buy => {
+                    *position += qty;
+                    price.value() * qty
+                }
+                OrderSide::Sell => {
+                    // stand-in for tantra-exec/docs/gaps/0014-paper-span-margin-model.md
+                    if *position < qty {
+                        return Err(BrokerError::InvalidRequest(format!(
+                            "short-opening sell on {}: paper exchange has no SPAN margin model (tantra-exec gap 0014)",
+                            order.instrument
+                        )));
+                    }
+                    *position -= qty;
+                    Decimal::ZERO
+                }
+            };
+            total += margin;
+            per_leg.push(Money::inr(margin));
+        }
+        BasketMarginEstimate::try_new(Money::inr(total), Money::inr(total), per_leg)
     }
 
     async fn get_order_status(&self, order_id: &str) -> Result<OrderStatus, BrokerError> {

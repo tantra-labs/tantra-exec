@@ -37,6 +37,7 @@ use uuid::Uuid;
 use crate::bracket::{BracketCapabilities, BracketOrderSpec, BracketTicket, StopUpdate};
 use crate::error::BrokerError;
 use crate::executor::BrokerExecutor;
+use crate::margin::BasketMarginEstimate;
 use crate::types::{BrokerHealth, BrokerMargins, BrokerPosition, OrderSnapshot};
 
 /// Request urgency class controlling queue ordering in [`TokenBucketRateLimiter`].
@@ -681,6 +682,14 @@ impl<E: BrokerExecutor> BrokerExecutor for RateLimitedBroker<E> {
     async fn fetch_margins(&self) -> Result<BrokerMargins, BrokerError> {
         self.budget_for(RequestPriority::Low).await?;
         self.inner.fetch_margins().await
+    }
+
+    async fn estimate_basket_margin(
+        &self,
+        orders: &[OrderRequest],
+    ) -> Result<BasketMarginEstimate, BrokerError> {
+        self.budget_for(RequestPriority::Low).await?;
+        self.inner.estimate_basket_margin(orders).await
     }
 
     async fn get_order_status(&self, order_id: &str) -> Result<OrderStatus, BrokerError> {

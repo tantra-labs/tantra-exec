@@ -22,8 +22,8 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
 use tantra_core::{
-    AccountId, Bar, FillReport, InstrumentId, Money, OrderRequest, OrderSide, OrderType, Price,
-    Quantity, Tick, TimeInForce,
+    AccountId, Bar, Currency, FillReport, InstrumentId, Money, OrderRequest, OrderSide, OrderType,
+    Price, Quantity, Tick, TimeInForce,
 };
 
 use crate::book;
@@ -59,6 +59,19 @@ pub struct AccountState {
     pub positions: HashMap<InstrumentId, Decimal>,
 }
 
+/// One external cash inflow (SIP contribution) on the paper account tape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CashDeposit {
+    /// Amount credited.
+    pub amount: Money,
+    /// Caller-supplied reference (e.g. SIP instalment id).
+    pub reference: String,
+    /// Caller-supplied credit time.
+    pub timestamp: DateTime<Utc>,
+    /// Cash balance (INR) after this deposit.
+    pub balance_after: Money,
+}
+
 /// The paper trading exchange aggregate: account, per-instrument books,
 /// resting orders, fills, and the immutable event stream.
 pub struct PaperExchange {
@@ -78,6 +91,7 @@ pub struct PaperExchange {
     pub(crate) mis: Option<MisSquareOffManager>,
     pub(crate) cost_fn: Box<dyn FillCostFn>,
     pub(crate) last_prices: HashMap<InstrumentId, Price>,
+    pub(crate) deposits: Vec<CashDeposit>,
 }
 
 impl fmt::Debug for PaperExchange {
@@ -90,6 +104,7 @@ impl fmt::Debug for PaperExchange {
             .field("events", &self.events)
             .field("fill_seq", &self.fill_seq)
             .field("order_seq", &self.order_seq)
+            .field("deposits", &self.deposits)
             .field("cost_fn", &"Box<dyn FillCostFn>")
             .finish_non_exhaustive()
     }
@@ -117,7 +132,60 @@ impl PaperExchange {
             mis: None,
             cost_fn: Box::new(ZeroFillCost),
             last_prices: HashMap::new(),
+            deposits: Vec::new(),
         }
+    }
+
+    /// Credit an external deposit at the caller-supplied time; returns the new cash balance (INR).
+    ///
+    /// # Errors
+    /// [`ExchangeError::Invalid`] for a non-INR or non-positive amount, an empty reference, a
+    /// timestamp earlier than the last deposit, or arithmetic overflow.
+    pub fn deposit_cash(
+        &mut self,
+        amount: Money,
+        now: DateTime<Utc>,
+        reference: impl Into<String>,
+    ) -> Result<Money, ExchangeError> {
+        let reference = reference.into();
+        if amount.currency() != Currency::Inr {
+            return Err(ExchangeError::Invalid("deposit must be in INR".into()));
+        }
+        if amount.amount() <= Decimal::ZERO {
+            return Err(ExchangeError::Invalid("deposit must be positive".into()));
+        }
+        if reference.trim().is_empty() {
+            return Err(ExchangeError::Invalid("deposit reference is empty".into()));
+        }
+        if self.deposits.last().is_some_and(|d| now < d.timestamp) {
+            return Err(ExchangeError::Invalid(
+                "deposit timestamp precedes the previous deposit".into(),
+            ));
+        }
+        let new_cash = self
+            .account
+            .cash
+            .checked_add(amount.amount())
+            .ok_or_else(|| ExchangeError::Invalid("deposit overflows cash balance".into()))?;
+        self.account.cash = new_cash;
+        let balance_after = Money::inr(new_cash);
+        self.deposits.push(CashDeposit {
+            amount,
+            reference,
+            timestamp: now,
+            balance_after,
+        });
+        Ok(balance_after)
+    }
+
+    /// The deposit tape in order.
+    pub fn deposits(&self) -> &[CashDeposit] {
+        &self.deposits
+    }
+
+    /// Sum of all deposits (INR).
+    pub fn total_deposits(&self) -> Money {
+        Money::inr(self.deposits.iter().map(|d| d.amount.amount()).sum())
     }
 
     /// Configure the statutory fee model.
