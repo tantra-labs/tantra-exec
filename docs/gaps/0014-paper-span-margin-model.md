@@ -2,7 +2,7 @@
 
 **Status**: open
 **Scope**: `crates/tantra-exec-paper` (`PaperExchangeExecutor::estimate_basket_margin`)
-**Plan**: follow-up to [`0005`](../plans/0005-paper-cashflow-deposits-and-basket-spread-margin-ports.md) (gap [`0013`](0013-paper-scheduled-deposits-and-multileg-margin-sequencer.md))
+**Plan**: follow-up to plan `0005` / gap `0013` (both closed, `cebb4ba`; see [closed index](README.md))
 
 ## What's stubbed
 
