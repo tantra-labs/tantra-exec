@@ -19,6 +19,7 @@ Per workspace rule `.agents/rules/gap-tracking.md`:
 | [0011](0011-order-normalisation-tick-lot-validity.md) | Order mapping: no tick/lot rounding, GTC mis-mapped, algo id unvalidated | medium — design review 2026-11 | open |
 | [0012](0012-credential-sourcing-and-legacy-env.md) | Credential store: legacy `HONBA_` env, no vault/file backend, in-memory sessions | medium — design review 2026-11 | open |
 | [0013](0013-paper-scheduled-deposits-and-multileg-margin-sequencer.md) | `PaperExchange` lacks scheduled cash deposits and `BrokerExecutor` lacks basket margin / buy-first spread sequencing | high — plan `0005`, root plan `0024` | open |
+| [0014](0014-paper-span-margin-model.md) | Paper exchange has no SPAN/exposure margin model: basket margin refuses short-opening legs | medium — follow-up to plan `0005` | open |
 
 ## Closed Gaps
 
