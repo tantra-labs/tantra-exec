@@ -39,6 +39,7 @@ use tantra_core::{
     InstrumentId, Money, OrderAck, OrderRequest, OrderSide, OrderStatus, OrderType, Price,
     Quantity, TimeInForce,
 };
+use tantra_exec_core::BasketMarginEstimate;
 use tantra_exec_core::decimal::{format_fixed_exact, quantity_to_u32_exact};
 use tantra_exec_core::wire;
 use tantra_exec_core::{
@@ -176,6 +177,40 @@ impl ZerodhaExecutor {
         Ok(form)
     }
 
+    /// Build the Kite `/margins/basket` JSON body: one object per order with
+    /// exact decimal prices (never routed through floating point).
+    pub fn build_basket_margin_body(
+        orders: &[OrderRequest],
+        product: ProductType,
+    ) -> Result<String, BrokerError> {
+        if orders.is_empty() {
+            return Err(BrokerError::InvalidRequest(
+                "basket margin needs at least one order".into(),
+            ));
+        }
+        fn js(s: &str) -> Result<String, BrokerError> {
+            serde_json::to_string(s).map_err(|e| BrokerError::InvalidRequest(e.to_string()))
+        }
+        let mut parts = Vec::with_capacity(orders.len());
+        for o in orders {
+            let f = Self::build_order_payload(o, product)?;
+            let get = |k: &str| f.get(k).cloned().unwrap_or_default();
+            let num = |k: &str| f.get(k).cloned().unwrap_or_else(|| "0".to_string());
+            parts.push(format!(
+                "{{\"exchange\":{},\"tradingsymbol\":{},\"transaction_type\":{},\"variety\":\"regular\",\"product\":{},\"order_type\":{},\"quantity\":{},\"price\":{},\"trigger_price\":{}}}",
+                js(&get("exchange"))?,
+                js(&get("tradingsymbol"))?,
+                js(&get("transaction_type"))?,
+                js(&get("product"))?,
+                js(&get("order_type"))?,
+                num("quantity"),
+                num("price"),
+                num("trigger_price"),
+            ));
+        }
+        Ok(format!("[{}]", parts.join(",")))
+    }
+
     /// Send a Kite request and return the parsed JSON body.
     ///
     /// Transport and envelope errors are mapped through [`map_kite_error`];
@@ -184,9 +219,9 @@ impl ZerodhaExecutor {
         &self,
         method: Method,
         path: &str,
-        form: Option<HashMap<&'static str, String>>,
+        body: KiteBody,
     ) -> Result<Value, BrokerError> {
-        self.request_kite_traced(method, path, form, None, None)
+        self.request_kite_traced(method, path, body, None, None)
             .await
     }
 
@@ -196,7 +231,7 @@ impl ZerodhaExecutor {
         &self,
         method: Method,
         path: &str,
-        form: Option<HashMap<&'static str, String>>,
+        body: KiteBody,
         trace_context: Option<&tantra_core::TraceContext>,
         ambiguous_on_io_err: Option<Uuid>,
     ) -> Result<Value, BrokerError> {
@@ -218,10 +253,12 @@ impl ZerodhaExecutor {
 
         let url = format!("{}{}", self.base_url, path);
         let req = self.client.request(method, &url).headers(headers);
-        let req = if let Some(form) = form {
-            req.form(&form)
-        } else {
-            req
+        let req = match body {
+            KiteBody::Form(form) => req.form(&form),
+            KiteBody::Json(text) => req
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(text),
+            KiteBody::Empty => req,
         };
         let started = Instant::now();
         let res = match req.send().await {
@@ -269,7 +306,7 @@ impl ZerodhaExecutor {
     }
 
     async fn get_kite(&self, path: &str) -> Result<Value, BrokerError> {
-        self.request_kite(Method::GET, path, None).await
+        self.request_kite(Method::GET, path, KiteBody::Empty).await
     }
 }
 
@@ -354,7 +391,7 @@ impl BrokerExecutor for ZerodhaExecutor {
             .request_kite_traced(
                 Method::POST,
                 "/orders/regular",
-                Some(form),
+                KiteBody::Form(form),
                 req.trace_context.as_ref(),
                 Some(req.client_order_id),
             )
@@ -395,7 +432,7 @@ impl BrokerExecutor for ZerodhaExecutor {
             .request_kite(
                 Method::PUT,
                 &format!("/orders/regular/{order_id}"),
-                Some(form),
+                KiteBody::Form(form),
             )
             .await?;
         let data: PlaceOrderData = Self::kite_data(value)?;
@@ -409,7 +446,9 @@ impl BrokerExecutor for ZerodhaExecutor {
 
     async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {
         let path = format!("/orders/regular/{order_id}");
-        let _ = self.request_kite(Method::DELETE, &path, None).await?;
+        let _ = self
+            .request_kite(Method::DELETE, &path, KiteBody::Empty)
+            .await?;
         Ok(())
     }
 
@@ -540,6 +579,48 @@ impl BrokerExecutor for ZerodhaExecutor {
         })
     }
 
+    /// Estimate basket margin via Kite `POST /margins/basket`.
+    ///
+    /// Uses the executor's default `product` (like `place_order`).
+    /// `consider_positions=true` lets Kite net existing positions, so the
+    /// final margin can exceed or undercut the initial margin.
+    async fn estimate_basket_margin(
+        &self,
+        orders: &[OrderRequest],
+    ) -> Result<BasketMarginEstimate, BrokerError> {
+        let body = Self::build_basket_margin_body(orders, self.product)?;
+        let value = self
+            .request_kite(
+                Method::POST,
+                "/margins/basket?consider_positions=true&mode=compact",
+                KiteBody::Json(body),
+            )
+            .await?;
+        let data = value.get("data").unwrap_or(&Value::Null);
+        let total = |v: Option<&Value>, what: &str| -> Result<Money, BrokerError> {
+            v.and_then(|x| x.get("total"))
+                .and_then(wire::decimal_from_json)
+                .map(Money::inr)
+                .ok_or_else(|| BrokerError::Transport(format!("kite basket margin missing {what}")))
+        };
+        let initial = total(data.get("initial"), "initial.total")?;
+        let final_ = total(data.get("final"), "final.total")?;
+        let legs = data
+            .get("orders")
+            .and_then(Value::as_array)
+            .ok_or_else(|| BrokerError::Transport("kite basket margin missing orders".into()))?;
+        if legs.len() != orders.len() {
+            return Err(BrokerError::Transport(
+                "kite basket margin orders length mismatch".into(),
+            ));
+        }
+        let per_leg = legs
+            .iter()
+            .map(|l| total(Some(l), "orders[].total"))
+            .collect::<Result<Vec<_>, _>>()?;
+        BasketMarginEstimate::try_new(initial, final_, per_leg)
+    }
+
     async fn get_order_status(&self, order_id: &str) -> Result<OrderStatus, BrokerError> {
         let value = self.get_kite(&format!("/orders/{order_id}")).await?;
         let orders: Vec<KiteOrderData> = Self::kite_data(value)?;
@@ -563,7 +644,7 @@ impl IcebergOrderExecutor for ZerodhaExecutor {
             .request_kite_traced(
                 Method::POST,
                 "/orders/iceberg",
-                Some(form),
+                KiteBody::Form(form),
                 parent.trace_context.as_ref(),
                 Some(parent.client_order_id),
             )
@@ -580,6 +661,13 @@ impl IcebergOrderExecutor for ZerodhaExecutor {
             trace_context: parent.trace_context,
         })
     }
+}
+
+/// Request body variants for Kite HTTP calls.
+enum KiteBody {
+    Empty,
+    Form(HashMap<&'static str, String>),
+    Json(String),
 }
 
 /// Construct a Kite iceberg order payload: the regular form legs plus the
