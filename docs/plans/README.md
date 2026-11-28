@@ -12,6 +12,7 @@ Per workspace rule `.agents/rules/gap-tracking.md`:
 | # | Title | Target Scope | Status |
 |---|-------|--------------|--------|
 | [0004](0004-design-review-2026-11.md) | tantra-exec design review (2026-11): idempotent submission, durable order state, secrets & audit integrity (gaps 0004–0012, R1–R6) | `tantra-exec-*` | Proposed |
+| [0005](0005-paper-cashflow-deposits-and-basket-spread-margin-ports.md) | Paper Exchange Cash-Flow Deposits, Basket Margin Estimation & Hedged Multi-Leg Sequencing | `tantra-exec-core`, `tantra-exec-paper`, `tantra-exec-zerodha` | Proposed (2026-11-28) — gap 0013; root plan `0024` |
 
 ## Implemented Plans
 
