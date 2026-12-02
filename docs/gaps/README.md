@@ -18,6 +18,7 @@ Per workspace rule `.agents/rules/gap-tracking.md`:
 | [0011](0011-order-normalisation-tick-lot-validity.md) | Order mapping: no tick/lot rounding, GTC mis-mapped, algo id unvalidated | medium — design review 2026-11 | open |
 | [0012](0012-credential-sourcing-and-legacy-env.md) | Credential store: legacy `HONBA_` env, no vault/file backend, in-memory sessions | medium — design review 2026-11 | open |
 | [0014](0014-paper-span-margin-model.md) | Paper exchange has no SPAN/exposure margin model: basket margin refuses short-opening legs | medium — follow-up to plan `0005` | open |
+| [0015](0015-broker-mapping-missing-values-as-zero.md) | Broker mappings turn missing prices/quantities into `Price::ZERO` / `Quantity::ZERO` (zerodha, upstox, angelone) | high — root gap 0012 follow-up | open |
 
 ## Closed Gaps
 
