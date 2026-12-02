@@ -11,7 +11,6 @@ description = "Facade of the tantra-exec bounded context (Hand): re-exports the 
 tantra-exec-core = { workspace = true }
 tantra-exec-auth = { workspace = true }
 tantra-exec-router = { workspace = true }
-tantra-exec-slicer = { workspace = true }
 tantra-exec-audit = { workspace = true }
 tantra-exec-zerodha = { workspace = true }
 tantra-exec-upstox = { workspace = true }

@@ -10,6 +10,6 @@ pub use tantra_exec_auth as auth;
 pub use tantra_exec_core as core;
 pub use tantra_exec_paper as paper;
 pub use tantra_exec_router as router;
-pub use tantra_exec_slicer as slicer;
+pub use tantra_exec_router::slicer;
 pub use tantra_exec_upstox as upstox;
 pub use tantra_exec_zerodha as zerodha;

@@ -6,10 +6,11 @@ use std::time::Duration;
 use chrono::Utc;
 use rust_decimal::Decimal;
 use tantra_core::Price;
-use tantra_exec_slicer::{
+use tantra_exec_router::slicer::{
     FreezeLimitCatalog, TwapChase, TwapConfig, TwapPlan, builtin_index_freezes, run_twap,
 };
 
+#[path = "slicer_common/mod.rs"]
 mod common;
 use common::{
     ScriptedBroker, ScriptedStream, ack_event, cancelled_event, fill_event, parent_request,

@@ -24,8 +24,8 @@ use tantra_exec_core::{
     BrokerError, BrokerExecutionEvent, BrokerExecutor, ExecutionStream, quantity_to_u32_exact,
 };
 
-use crate::freeze::FreezeLimitCatalog;
-use crate::jitter::JitterSource;
+use super::freeze::FreezeLimitCatalog;
+use super::jitter::JitterSource;
 
 /// Limit-chase behaviour knobs.
 #[derive(Debug, Clone, PartialEq, Eq)]

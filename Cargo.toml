@@ -5,7 +5,6 @@ members = [
   "crates/tantra-exec-core",
   "crates/tantra-exec-auth",
   "crates/tantra-exec-router",
-  "crates/tantra-exec-slicer",
   "crates/tantra-exec-audit",
   "crates/tantra-exec-zerodha",
   "crates/tantra-exec-upstox",
@@ -29,7 +28,6 @@ tantra-risk = { path = "../tantra-risk" }
 tantra-exec = { path = "crates/tantra-exec" }
 tantra-exec-core = { path = "crates/tantra-exec-core" }
 tantra-exec-auth = { path = "crates/tantra-exec-auth" }
-tantra-exec-slicer = { path = "crates/tantra-exec-slicer" }
 tantra-exec-router = { path = "crates/tantra-exec-router" }
 tantra-exec-audit = { path = "crates/tantra-exec-audit" }
 tantra-exec-zerodha = { path = "crates/tantra-exec-zerodha" }

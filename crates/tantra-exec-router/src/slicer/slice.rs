@@ -20,7 +20,7 @@ use uuid::Uuid;
 use tantra_core::{OrderRequest, Quantity};
 use tantra_exec_core::{BrokerError, BrokerExecutor, quantity_to_u32_exact};
 
-use crate::freeze::FreezeLimitCatalog;
+use super::freeze::FreezeLimitCatalog;
 
 /// One planned child order.
 #[derive(Debug, Clone, PartialEq, Eq)]

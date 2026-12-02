@@ -3,11 +3,13 @@ name = "tantra-exec-router"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "OTR-aware smart order router: mandatory tantra_risk::RiskEngine pre-trade gating, health circuit breakers, cost-optimized ranking, and transparent transport-level failover"
+description = "L2 pre-broker execution pipeline: SEBI scrip-freeze slicer (Iceberg/TWAP), OTR-aware Smart Order Router, health circuit breakers, and RiskEngine gate"
 
 [dependencies]
+async-trait.workspace = true
 chrono.workspace = true
 rust_decimal.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -17,4 +19,4 @@ tantra-exec-core.workspace = true
 tantra-risk.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
+proptest.workspace = true

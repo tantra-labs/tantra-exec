@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use tantra_core::OrderSide;
 use tantra_exec_core::BrokerError;
-use tantra_exec_slicer::{
+use tantra_exec_router::slicer::{
     FreezeLimitCatalog, FreezeLimitSlicer, builtin_index_freezes, place_slice_plan,
     plan_against_limit,
 };
 
+#[path = "slicer_common/mod.rs"]
 mod common;
 use common::{ScriptedBroker, parent_request};
 

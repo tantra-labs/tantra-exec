@@ -4,8 +4,9 @@
 
 use proptest::prelude::*;
 
-use tantra_exec_slicer::plan_against_limit;
+use tantra_exec_router::slicer::plan_against_limit;
 
+#[path = "slicer_common/mod.rs"]
 mod common;
 use common::parent_request;
 

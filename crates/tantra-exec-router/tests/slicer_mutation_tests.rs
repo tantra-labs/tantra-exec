@@ -9,7 +9,7 @@
 use rust_decimal::Decimal;
 use tantra_core::{Exchange, InstrumentId, OrderRequest, OrderSide, OrderType, Price, Quantity};
 use tantra_exec_core::BrokerError;
-use tantra_exec_slicer::plan_against_limit;
+use tantra_exec_router::slicer::plan_against_limit;
 
 fn make_req(qty: u64) -> OrderRequest {
     OrderRequest::new(

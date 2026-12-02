@@ -7,8 +7,11 @@ use tantra_core::Quantity;
 use tantra_exec_core::BrokerError;
 use tantra_exec_core::ExecutionStream;
 
-use tantra_exec_slicer::{MAX_NATIVE_ICEBERG_LEGS, native_leg_count, run_synthetic_iceberg};
+use tantra_exec_router::slicer::{
+    MAX_NATIVE_ICEBERG_LEGS, native_leg_count, run_synthetic_iceberg,
+};
 
+#[path = "slicer_common/mod.rs"]
 mod common;
 use common::{
     ScriptedBroker, ScriptedStream, ack_event, cancelled_event, fill_event, parent_request,

@@ -1,7 +1,7 @@
 //! M3 freeze-limit catalog contract tests (plan §3.4 item 2).
 
 use tantra_core::{Exchange, InstrumentId};
-use tantra_exec_slicer::{FreezeLimitCatalog, builtin_index_freezes};
+use tantra_exec_router::slicer::{FreezeLimitCatalog, builtin_index_freezes};
 
 fn sbin() -> InstrumentId {
     InstrumentId::try_new(Exchange::Nse, "SBIN")

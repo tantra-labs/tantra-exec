@@ -1,4 +1,5 @@
-//! OTR-aware smart order router integrating with deterministic risk engine.
+//! L2 pre-broker execution pipeline: SEBI scrip-freeze slicer ([`slicer`])
+//! and OTR-aware Smart Order Router ([`router`] / root re-exports).
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -114,7 +115,17 @@ impl SmartOrderRouter {
 pub mod cost;
 pub mod health;
 pub mod otr;
+pub mod slicer;
 pub mod sor;
+
+/// Canonical router module namespace (`tantra_exec_router::{router, slicer}`).
+pub mod router {
+    pub use crate::{
+        BrokerCostModel, BrokerRegistration, BrokerStatus, CircuitState, ExecRouter, HealthConfig,
+        HealthTracker, OtrBalanceConfig, OtrLedger, ResilientRouter, RoutePolicy, RoutedAck,
+        SmartOrderRouter, SorConfig, cost, health, otr, sor,
+    };
+}
 
 pub use cost::BrokerCostModel;
 pub use health::{CircuitState, HealthConfig, HealthTracker};
@@ -122,9 +133,3 @@ pub use otr::{OtrBalanceConfig, OtrLedger};
 pub use sor::{
     BrokerRegistration, BrokerStatus, ResilientRouter, RoutePolicy, RoutedAck, SorConfig,
 };
-
-// ---------------------------------------------------------------------------
-// Legacy v1 routers (backward compatibility) — superseded by `sor` v2 for
-// multi-broker routing; kept for the integrated risk-engine flow and for
-// exact notional helpers.
-// ---------------------------------------------------------------------------
