@@ -23,7 +23,10 @@ use tantra_core::{
     Exchange, InstrumentId, Money, OrderAck, OrderRequest, OrderSide, OrderStatus, OrderType,
     Price, Quantity, TraceContext,
 };
-use tantra_exec_core::{BrokerError, BrokerExecutionEvent, BrokerExecutor, ExecutionStream};
+use tantra_exec_core::{
+    BrokerError, BrokerExecutionEvent, BrokerExecutor, CorrelationKey, ExecutionStream,
+    InMemoryOrderCorrelationStore, OrderCorrelationStore,
+};
 use tantra_exec_upstox::{UpstoxExecutor, UpstoxOrderStream};
 
 async fn spawn_mock(app: Router) -> String {
@@ -167,7 +170,14 @@ async fn conformance_server_downtime_503() {
 async fn conformance_complete_fill_golden_conversion() {
     let fixture = include_str!("fixtures/fill_complete.json");
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut stream = UpstoxOrderStream::new(rx);
+    let store = std::sync::Arc::new(InMemoryOrderCorrelationStore::default());
+    store
+        .record(
+            &CorrelationKey::new("acct", "240221000123456"),
+            uuid::Uuid::new_v4(),
+        )
+        .unwrap();
+    let mut stream = UpstoxOrderStream::new(rx).with_correlation_store(store, "acct");
 
     tx.send(fixture.to_string()).unwrap();
     let event = stream.next_event().await.expect("fill event");
@@ -191,7 +201,14 @@ async fn conformance_complete_fill_golden_conversion() {
 async fn conformance_partial_fill_golden_conversion() {
     let fixture = include_str!("fixtures/fill_partial.json");
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut stream = UpstoxOrderStream::new(rx);
+    let store = std::sync::Arc::new(InMemoryOrderCorrelationStore::default());
+    store
+        .record(
+            &CorrelationKey::new("acct", "240221000123457"),
+            uuid::Uuid::new_v4(),
+        )
+        .unwrap();
+    let mut stream = UpstoxOrderStream::new(rx).with_correlation_store(store, "acct");
 
     tx.send(fixture.to_string()).unwrap();
     let event = stream.next_event().await.expect("partial fill event");

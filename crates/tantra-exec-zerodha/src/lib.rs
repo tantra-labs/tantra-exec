@@ -477,7 +477,11 @@ impl BrokerExecutor for ZerodhaExecutor {
                     .and_then(DecodedOrderTag::decode)
                     .and_then(|decoded| decoded.exact_uuid());
                 Ok(OrderSnapshot {
-                    average_price: None,
+                    average_price: o
+                        .average_price
+                        .as_ref()
+                        .and_then(wire::price_from_json)
+                        .filter(|p| !p.value().is_zero()),
                     order_id: o.order_id,
                     client_order_id,
                     exchange_order_id: o.exchange_order_id,
@@ -703,6 +707,8 @@ struct KiteOrderData {
 
 #[derive(Debug, serde::Deserialize)]
 struct KiteOrder {
+    #[serde(default)]
+    average_price: Option<Value>,
     order_id: String,
     #[serde(default)]
     exchange_order_id: Option<String>,

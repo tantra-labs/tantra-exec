@@ -4,19 +4,32 @@
 //! The stream is driven entirely offline through `AngelOneOrderStream::new`
 //! — no socket required.
 
-use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use tantra_core::{Exchange, OrderSide, Price};
 use tantra_exec_angelone::ws::{AngelOneOrderStream, parse_order_feed_frame};
-use tantra_exec_core::{BrokerExecutionEvent, ExecutionStream};
+use tantra_exec_core::{
+    BrokerError, BrokerExecutionEvent, CorrelationKey, ExecutionStream,
+    InMemoryOrderCorrelationStore, OrderCorrelationStore, UnmatchedReason,
+};
 
 /// Build an executor-style stream fed by an unbounded frame channel.
 fn stream() -> (mpsc::UnboundedSender<String>, AngelOneOrderStream) {
     let (tx, rx) = mpsc::unbounded_channel::<String>();
-    (tx, AngelOneOrderStream::new(rx))
+    let store = Arc::new(InMemoryOrderCorrelationStore::default());
+    for oid in ["110000001", "110000002"] {
+        store
+            .record(&CorrelationKey::new("acct", oid), Uuid::new_v4())
+            .expect("record");
+    }
+    (
+        tx,
+        AngelOneOrderStream::new(rx).with_correlation_store(store, "acct"),
+    )
 }
 
 fn open_frame(order_id: &str, status: &str) -> String {
@@ -186,10 +199,8 @@ async fn rejected_frame_emits_order_rejected() {
 async fn correlation_lookup_is_applied() {
     let (tx, rx) = mpsc::unbounded_channel::<String>();
     let client_id = Uuid::new_v4();
-    let mut lookup: HashMap<String, Uuid> = HashMap::new();
-    lookup.insert("110000001".to_string(), client_id);
     let mut stream = AngelOneOrderStream::new(rx)
-        .with_correlation_lookup(move |order_id| lookup.get(order_id).copied());
+        .with_correlation_store(store_with("110000001", client_id), "acct");
     tx.send(open_frame("110000001", "open")).unwrap();
 
     match stream.next_event().await.unwrap() {
@@ -253,4 +264,78 @@ fn open_frame_as_object(order_id: &str, status: &str) -> serde_json::Value {
         "status": status,
         "ordertag": "ALGO-1"
     })
+}
+
+fn store_with(oid: &str, client: uuid::Uuid) -> Arc<InMemoryOrderCorrelationStore> {
+    let store = Arc::new(InMemoryOrderCorrelationStore::default());
+    store
+        .record(&CorrelationKey::new("acct", oid), client)
+        .expect("record");
+    store
+}
+
+#[tokio::test]
+async fn unknown_order_without_tag_is_unmatched_never_nil() {
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let mut stream = AngelOneOrderStream::new(rx);
+    tx.send(open_frame("110000001", "open")).unwrap();
+    match stream.next_event().await.unwrap() {
+        BrokerExecutionEvent::Unmatched(u) => {
+            assert_eq!(u.order_id, "110000001");
+            assert_eq!(u.reason, UnmatchedReason::UnknownOrder);
+        }
+        other => panic!("expected Unmatched, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn exact_tag_attributes_and_records_in_store() {
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let client = uuid::Uuid::new_v4();
+    let store = Arc::new(InMemoryOrderCorrelationStore::default());
+    let mut stream = AngelOneOrderStream::new(rx).with_correlation_store(store.clone(), "acct");
+    tx.send(tagged_open("110000001", &client.to_string()))
+        .unwrap();
+    match stream.next_event().await.unwrap() {
+        BrokerExecutionEvent::OrderAck(a) => assert_eq!(a.client_order_id, client),
+        other => panic!("expected ack, got {other:?}"),
+    }
+    assert_eq!(
+        store
+            .resolve(&CorrelationKey::new("acct", "110000001"))
+            .unwrap(),
+        Some(client)
+    );
+}
+
+#[tokio::test]
+async fn seeded_cumulative_fill_suppresses_duplicate_fill() {
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let client = uuid::Uuid::new_v4();
+    let mut stream = AngelOneOrderStream::new(rx)
+        .with_correlation_store(store_with("110000001", client), "acct");
+    stream.seed_cumulative_fill("110000001", tantra_core::Quantity::from_u64(100));
+    tx.send(fill_frame("110000001", "complete", "100")).unwrap();
+    drop(tx);
+    assert!(matches!(
+        stream.next_event().await,
+        Err(BrokerError::Transport(_))
+    ));
+}
+
+#[tokio::test]
+async fn reconnect_flag_is_taken_once() {
+    let (_tx, rx) = mpsc::unbounded_channel::<String>();
+    let mut stream = AngelOneOrderStream::new(rx);
+    assert!(!stream.take_reconnected());
+    stream.reconnect_flag().store(true, Ordering::Release);
+    assert!(stream.take_reconnected());
+    assert!(!stream.take_reconnected());
+}
+
+fn tagged_open(order_id: &str, tag: &str) -> String {
+    let mut v: serde_json::Value =
+        serde_json::from_str(&open_frame(order_id, "open")).expect("json");
+    v["ordertag"] = serde_json::json!(tag);
+    v.to_string()
 }

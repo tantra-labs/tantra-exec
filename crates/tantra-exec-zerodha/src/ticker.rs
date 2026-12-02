@@ -16,10 +16,12 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
+use rust_decimal::prelude::ToPrimitive;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -27,7 +29,10 @@ use tantra_core::{
     FillReport, InstrumentId, Money, OrderAck, OrderSide, OrderStatus, Price, Quantity,
 };
 use tantra_exec_core::wire;
-use tantra_exec_core::{BrokerError, BrokerExecutionEvent, ExecutionStream};
+use tantra_exec_core::{
+    BrokerError, BrokerExecutionEvent, CorrelationKey, DecodedOrderTag, ExecutionStream,
+    OrderCorrelationStore, UnmatchedOrderUpdate, UnmatchedReason,
+};
 
 /// Default Kite Ticker endpoint.
 pub const TICKER_WS_URL: &str = "wss://ws.kite.trade";
@@ -167,9 +172,6 @@ fn ticker_price_of(update: &KiteTickerOrderUpdate) -> Price {
         .unwrap_or(Price::ZERO)
 }
 
-/// Lookup function mapping broker order ids to client correlation ids.
-pub type CorrelationLookup = Arc<dyn Fn(&str) -> Option<uuid::Uuid> + Send + Sync>;
-
 /// Kite Ticker order-feed [`ExecutionStream`].
 ///
 /// Consumes text frames pushed by any transport (see [`spawn_order_updates`]
@@ -180,7 +182,8 @@ pub struct KiteTickerOrderStream {
     frame_rx: mpsc::UnboundedReceiver<String>,
     pending: VecDeque<BrokerExecutionEvent>,
     fills: HashMap<String, u64>,
-    client_order_id_of: CorrelationLookup,
+    correlation: Option<(Arc<dyn OrderCorrelationStore>, String)>,
+    reconnected: Arc<AtomicBool>,
 }
 
 impl KiteTickerOrderStream {
@@ -190,26 +193,79 @@ impl KiteTickerOrderStream {
             frame_rx,
             pending: VecDeque::new(),
             fills: HashMap::new(),
-            client_order_id_of: Arc::new(|_| None),
+            correlation: None,
+            reconnected: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Inject a lookup mapping broker order ids to client correlation ids
-    /// (e.g. fed by the OMS at placement time). Unmatched ids keep the nil
-    /// correlation marker.
-    pub fn with_correlation_lookup(
+    /// Attach a correlation store used to resolve broker order ids to client
+    /// order ids (`account` namespaces the keys). Orders unknown to the store
+    /// are attributed from an exact-UUID order tag when present; otherwise they
+    /// surface as `BrokerExecutionEvent::Unmatched`.
+    pub fn with_correlation_store(
         mut self,
-        lookup: impl Fn(&str) -> Option<uuid::Uuid> + Send + Sync + 'static,
+        store: Arc<dyn OrderCorrelationStore>,
+        account: impl Into<String>,
     ) -> Self {
-        self.client_order_id_of = Arc::new(lookup);
+        self.correlation = Some((store, account.into()));
         self
     }
 
+    /// Shared flag set to `true` on every reconnect after the first connect.
+    pub fn reconnect_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.reconnected)
+    }
+
+    fn resolve_client_order_id(&self, order_id: &str, tag: Option<&str>) -> Option<uuid::Uuid> {
+        let tagged = tag
+            .and_then(DecodedOrderTag::decode)
+            .and_then(|decoded| decoded.exact_uuid());
+        let Some((store, account)) = &self.correlation else {
+            return tagged;
+        };
+        let key = CorrelationKey::new(account.clone(), order_id.to_string());
+        match store.resolve(&key) {
+            Ok(Some(id)) => return Some(id),
+            Ok(None) => {}
+            Err(err) => tracing::warn!(%err, order_id, "order correlation resolve failed"),
+        }
+        let id = tagged?;
+        if let Err(err) = store.record(&key, id) {
+            tracing::warn!(%err, order_id, "order correlation record failed");
+        }
+        Some(id)
+    }
+
+    fn forget_order(&self, order_id: &str) {
+        if let Some((store, account)) = &self.correlation {
+            let key = CorrelationKey::new(account.clone(), order_id.to_string());
+            if let Err(err) = store.remove(&key) {
+                tracing::warn!(%err, order_id, "order correlation remove failed");
+            }
+        }
+    }
+
     fn dispatch(&mut self, update: KiteTickerOrderUpdate) -> Option<BrokerExecutionEvent> {
-        let client_order_id =
-            (self.client_order_id_of)(&update.order_id).unwrap_or(uuid::Uuid::nil());
         let status_upper = update.status.to_uppercase();
         if let Some(st) = ticker_status_event(&status_upper) {
+            let Some(client_order_id) =
+                self.resolve_client_order_id(&update.order_id, update.tag.as_deref())
+            else {
+                let cumulative = update
+                    .filled_quantity
+                    .as_ref()
+                    .and_then(wire::integer_from_json)
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                return Some(BrokerExecutionEvent::Unmatched(UnmatchedOrderUpdate {
+                    order_id: update.order_id.clone(),
+                    tag: update.tag.clone(),
+                    status: st,
+                    cumulative_filled: Quantity::from_u64(cumulative),
+                    reason: UnmatchedReason::UnknownOrder,
+                    timestamp: ticker_timestamp(&update),
+                }));
+            };
             return Some(BrokerExecutionEvent::OrderAck(OrderAck {
                 order_id: update.order_id.clone(),
                 client_order_id,
@@ -236,6 +292,26 @@ impl KiteTickerOrderStream {
                 if filled <= prev {
                     return None;
                 }
+                let Some(client_order_id) =
+                    self.resolve_client_order_id(&update.order_id, update.tag.as_deref())
+                else {
+                    let status = if status_upper == "COMPLETE" {
+                        OrderStatus::Filled
+                    } else {
+                        OrderStatus::PartiallyFilled
+                    };
+                    return Some(BrokerExecutionEvent::Unmatched(UnmatchedOrderUpdate {
+                        order_id: update.order_id.clone(),
+                        tag: update.tag.clone(),
+                        status,
+                        cumulative_filled: Quantity::from_u64(filled),
+                        reason: UnmatchedReason::UnknownOrder,
+                        timestamp: ticker_timestamp(&update),
+                    }));
+                };
+                if status_upper == "COMPLETE" {
+                    self.forget_order(&update.order_id);
+                }
                 Some(BrokerExecutionEvent::Fill(FillReport {
                     fill_id: format!("{}:{filled}", update.order_id),
                     order_id: update.order_id.clone(),
@@ -254,17 +330,23 @@ impl KiteTickerOrderStream {
                     trace_context: None,
                 }))
             }
-            "REJECTED" => Some(BrokerExecutionEvent::OrderRejected {
-                order_id: Some(update.order_id.clone()),
-                reason: update
-                    .status_message
-                    .clone()
-                    .unwrap_or_else(|| "rejected by broker".into()),
-            }),
-            "CANCELLED" | "AMO CANCELLED" => Some(BrokerExecutionEvent::OrderCancelled {
-                order_id: update.order_id.clone(),
-                reason: update.status_message.clone(),
-            }),
+            "REJECTED" => {
+                self.forget_order(&update.order_id);
+                Some(BrokerExecutionEvent::OrderRejected {
+                    order_id: Some(update.order_id.clone()),
+                    reason: update
+                        .status_message
+                        .clone()
+                        .unwrap_or_else(|| "rejected by broker".into()),
+                })
+            }
+            "CANCELLED" | "AMO CANCELLED" => {
+                self.forget_order(&update.order_id);
+                Some(BrokerExecutionEvent::OrderCancelled {
+                    order_id: update.order_id.clone(),
+                    reason: update.status_message.clone(),
+                })
+            }
             _ => None,
         }
     }
@@ -272,6 +354,18 @@ impl KiteTickerOrderStream {
 
 #[async_trait]
 impl ExecutionStream for KiteTickerOrderStream {
+    fn take_reconnected(&mut self) -> bool {
+        self.reconnected.swap(false, Ordering::AcqRel)
+    }
+
+    fn seed_cumulative_fill(&mut self, order_id: &str, cumulative_filled: Quantity) {
+        let Some(value) = cumulative_filled.value().to_u64() else {
+            return;
+        };
+        let entry = self.fills.entry(order_id.to_string()).or_insert(0);
+        *entry = (*entry).max(value);
+    }
+
     async fn next_event(&mut self) -> Result<BrokerExecutionEvent, BrokerError> {
         loop {
             if let Some(event) = self.pending.pop_front() {
@@ -350,6 +444,8 @@ pub async fn spawn_order_updates_with(
     use tokio_tungstenite::tungstenite::Message;
 
     let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let reconnected = Arc::new(AtomicBool::new(false));
+    let reconnected_task = Arc::clone(&reconnected);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), BrokerError>>();
 
     let api_key = api_key.to_string();
@@ -382,6 +478,8 @@ pub async fn spawn_order_updates_with(
             };
             if let Some(ready) = ready.take() {
                 let _ = ready.send(Ok(()));
+            } else {
+                reconnected_task.store(true, Ordering::Release);
             }
             let (mut write, mut read) = socket.split();
             let mut keepalive = tokio::time::interval(config.keepalive);
@@ -428,7 +526,11 @@ pub async fn spawn_order_updates_with(
     });
 
     match ready_rx.await {
-        Ok(Ok(())) => Ok(KiteTickerOrderStream::new(rx)),
+        Ok(Ok(())) => {
+            let mut stream = KiteTickerOrderStream::new(rx);
+            stream.reconnected = reconnected;
+            Ok(stream)
+        }
         Ok(Err(err)) => Err(err),
         Err(_) => Err(BrokerError::Transport("kite ticker connector died".into())),
     }

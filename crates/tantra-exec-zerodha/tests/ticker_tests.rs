@@ -4,7 +4,12 @@
 //! dispatch with cumulative-fill deltas, correlation lookup, and stream
 //! closure behaviour.
 
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
+use tantra_exec_core::{
+    CorrelationKey, InMemoryOrderCorrelationStore, OrderCorrelationStore, UnmatchedReason,
+};
 
 use tokio::sync::mpsc;
 
@@ -79,11 +84,12 @@ fn skips_foreign_frames_and_errors_on_error_frames() {
 #[tokio::test]
 async fn stream_emits_ack_then_delta_fills_rejection_cancel() {
     let (tx, rx) = mpsc::unbounded_channel::<String>();
-    let mut stream = KiteTickerOrderStream::new(rx);
+    let mut stream = KiteTickerOrderStream::new(rx)
+        .with_correlation_store(store_with("220119000332528", uuid::Uuid::new_v4()), "acct");
 
     tx.send(frame(serde_json::json!([update("OPEN", 0)])))
         .unwrap();
-    tx.send(frame(serde_json::json!([update("COMPLETE", 40)])))
+    tx.send(frame(serde_json::json!([update("UPDATE", 40)])))
         .unwrap();
     tx.send(frame(serde_json::json!([update("UPDATE", 70)])))
         .unwrap();
@@ -138,7 +144,7 @@ async fn correlation_lookup_flows_into_events() {
     let (tx, rx) = mpsc::unbounded_channel::<String>();
     let oid = uuid::Uuid::new_v4();
     let mut stream = KiteTickerOrderStream::new(rx)
-        .with_correlation_lookup(move |order_id| (order_id == "220119000332528").then_some(oid));
+        .with_correlation_store(store_with("220119000332528", oid), "acct");
     tx.send(frame(serde_json::json!([update("OPEN", 0)])))
         .unwrap();
     match stream.next_event().await.unwrap() {
@@ -182,4 +188,83 @@ async fn ticker_connector_resolves_into_stream_stream_type() {
             let _ = tokio::time::timeout(Duration::from_secs(1), stream.next_event()).await;
         }
     }
+}
+
+fn store_with(oid: &str, client: uuid::Uuid) -> Arc<InMemoryOrderCorrelationStore> {
+    let store = Arc::new(InMemoryOrderCorrelationStore::default());
+    store
+        .record(&CorrelationKey::new("acct", oid), client)
+        .expect("record");
+    store
+}
+
+#[tokio::test]
+async fn unknown_order_without_tag_is_unmatched_never_nil() {
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let mut stream = KiteTickerOrderStream::new(rx);
+    tx.send(frame(serde_json::json!([update("OPEN", 0)])))
+        .unwrap();
+    match stream.next_event().await.unwrap() {
+        BrokerExecutionEvent::Unmatched(u) => {
+            assert_eq!(u.order_id, "220119000332528");
+            assert_eq!(u.reason, UnmatchedReason::UnknownOrder);
+        }
+        other => panic!("expected Unmatched, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn exact_tag_attributes_and_records_in_store() {
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let client = uuid::Uuid::new_v4();
+    let store = Arc::new(InMemoryOrderCorrelationStore::default());
+    let mut stream = KiteTickerOrderStream::new(rx).with_correlation_store(store.clone(), "acct");
+    tx.send(frame(serde_json::json!([tagged_update(
+        "OPEN",
+        0,
+        &client.to_string()
+    )])))
+    .unwrap();
+    match stream.next_event().await.unwrap() {
+        BrokerExecutionEvent::OrderAck(a) => assert_eq!(a.client_order_id, client),
+        other => panic!("expected ack, got {other:?}"),
+    }
+    assert_eq!(
+        store
+            .resolve(&CorrelationKey::new("acct", "220119000332528"))
+            .unwrap(),
+        Some(client)
+    );
+}
+
+#[tokio::test]
+async fn seeded_cumulative_fill_suppresses_duplicate_fill() {
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let client = uuid::Uuid::new_v4();
+    let mut stream = KiteTickerOrderStream::new(rx)
+        .with_correlation_store(store_with("220119000332528", client), "acct");
+    stream.seed_cumulative_fill("220119000332528", tantra_core::Quantity::from_u64(100));
+    tx.send(frame(serde_json::json!([update("COMPLETE", 100)])))
+        .unwrap();
+    drop(tx);
+    assert!(matches!(
+        stream.next_event().await,
+        Err(BrokerError::Transport(_))
+    ));
+}
+
+#[tokio::test]
+async fn reconnect_flag_is_taken_once() {
+    let (_tx, rx) = mpsc::unbounded_channel::<String>();
+    let mut stream = KiteTickerOrderStream::new(rx);
+    assert!(!stream.take_reconnected());
+    stream.reconnect_flag().store(true, Ordering::Release);
+    assert!(stream.take_reconnected());
+    assert!(!stream.take_reconnected());
+}
+
+fn tagged_update(status: &str, filled: u64, tag: &str) -> serde_json::Value {
+    let mut v = update(status, filled);
+    v["tag"] = serde_json::Value::String(tag.to_string());
+    v
 }
