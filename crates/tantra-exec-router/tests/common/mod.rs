@@ -131,6 +131,7 @@ impl BrokerExecutor for MockBroker {
                 let order_id = format!("{}-{}", self.name, *seq);
                 self.placements.lock().unwrap().push(req.clone());
                 self.book.lock().unwrap().push(OrderSnapshot {
+                    average_price: None,
                     order_id,
                     client_order_id: Some(req.client_order_id),
                     exchange_order_id: None,

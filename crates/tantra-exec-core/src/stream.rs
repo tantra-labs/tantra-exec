@@ -7,7 +7,8 @@
 //! [`BrokerExecutionEvent`] taxonomy shared by all broker transport adapters.
 
 use async_trait::async_trait;
-use tantra_core::OrderAck;
+use chrono::{DateTime, Utc};
+use tantra_core::{OrderAck, OrderStatus, Quantity};
 use tokio::sync::mpsc;
 
 use crate::error::BrokerError;
@@ -21,6 +22,45 @@ pub trait ExecutionStream: Send + Sync {
     /// Transport-level reconnect handling is owned by the concrete adapter;
     /// on unrecoverable stream failure the method returns a [`BrokerError`].
     async fn next_event(&mut self) -> Result<BrokerExecutionEvent, BrokerError>;
+
+    /// True once after every transport (re)connect since the last call.
+    fn take_reconnected(&mut self) -> bool {
+        false
+    }
+
+    /// Tell the adapter's delta tracker that fills up to `cumulative_filled`
+    /// were already emitted for `order_id`.
+    fn seed_cumulative_fill(&mut self, order_id: &str, cumulative_filled: Quantity) {
+        let _ = (order_id, cumulative_filled);
+    }
+}
+
+/// Why an update could not be attributed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmatchedReason {
+    /// The broker order maps to no known client order id.
+    UnknownOrder,
+    /// A fill occurred but its price could not be derived.
+    MissingFillPrice,
+}
+
+/// An update for a broker order that cannot be attributed to a client order
+/// id (or a fill whose price cannot be derived), surfaced explicitly instead
+/// of a nil UUID.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnmatchedOrderUpdate {
+    /// Broker order id.
+    pub order_id: String,
+    /// Raw wire tag, when the broker reported one.
+    pub tag: Option<String>,
+    /// Broker-reported status.
+    pub status: OrderStatus,
+    /// Cumulative filled quantity reported by the broker.
+    pub cumulative_filled: Quantity,
+    /// Why it is unmatched.
+    pub reason: UnmatchedReason,
+    /// Snapshot / event timestamp.
+    pub timestamp: DateTime<Utc>,
 }
 
 /// Real-time order lifecycle event pushed by a broker transport.
@@ -51,6 +91,8 @@ pub enum BrokerExecutionEvent {
         /// Rejection reason from broker
         reason: String,
     },
+    /// Update that could not be attributed to a client order.
+    Unmatched(UnmatchedOrderUpdate),
 }
 
 impl BrokerExecutionEvent {
@@ -61,6 +103,7 @@ impl BrokerExecutionEvent {
             Self::Fill(fill) => Some(&fill.order_id),
             Self::OrderCancelled { order_id, .. } => Some(order_id),
             Self::OrderRejected { order_id, .. } => order_id.as_deref(),
+            Self::Unmatched(u) => Some(&u.order_id),
         }
     }
 }

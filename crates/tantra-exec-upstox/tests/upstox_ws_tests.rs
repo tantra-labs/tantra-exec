@@ -178,6 +178,7 @@ async fn correlation_lookup_flows_into_events() {
         BrokerExecutionEvent::OrderAck(_) => panic!("complete frame must be a fill"),
         BrokerExecutionEvent::Fill(fill) => assert_eq!(fill.client_order_id, cid),
         BrokerExecutionEvent::OrderCancelled { .. }
+        | BrokerExecutionEvent::Unmatched(_)
         | BrokerExecutionEvent::OrderRejected { .. } => {
             panic!("unexpected terminal event")
         }

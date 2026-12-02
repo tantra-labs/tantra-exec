@@ -18,11 +18,13 @@
 //! - [`error`] — [`BrokerError`] taxonomy
 
 pub mod bracket;
+pub mod correlation;
 pub mod decimal;
 pub mod error;
 pub mod executor;
 pub mod margin;
 pub mod ratelimit;
+pub mod reconcile;
 pub mod sequencing;
 pub mod sim;
 pub mod stream;
@@ -36,6 +38,7 @@ pub use bracket::{
     BracketCapabilities, BracketError, BracketEvent, BracketOrderSpec, BracketTicket,
     BracketTracker, FillRecord, StopUpdate, stop_client_order_id,
 };
+pub use correlation::{CorrelationKey, InMemoryOrderCorrelationStore, OrderCorrelationStore};
 pub use decimal::{format_fixed_exact, quantity_to_u32_exact};
 pub use error::BrokerError;
 pub use executor::{
@@ -47,10 +50,12 @@ pub use ratelimit::{
     BrokerRateCatalog, RateLimitedBroker, RateLimiterConfig, RequestPriority,
     TokenBucketRateLimiter,
 };
+pub use reconcile::{EventSource, ReconcilingStream, SourcedEvent};
 pub use sequencing::sequence_hedged_spread_legs;
 pub use sim::SimExecutionPort;
 pub use stream::{
     BrokerExecutionEvent, ChannelExecutionStream, ExecutionEventSink, ExecutionStream,
+    UnmatchedOrderUpdate, UnmatchedReason,
 };
 pub use tag::{
     ANGELONE_TAG_MAX_LEN, DecodedOrderTag, KITE_TAG_MAX_LEN, OrderTag, OrderTagRegistry,

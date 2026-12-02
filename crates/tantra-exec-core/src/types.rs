@@ -181,6 +181,9 @@ pub struct OrderSnapshot {
     pub product: Option<ProductType>,
     /// Snapshot timestamp
     pub timestamp: DateTime<Utc>,
+    /// Broker-reported volume-weighted average price of this order's fills.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average_price: Option<Price>,
 }
 
 impl OrderSnapshot {

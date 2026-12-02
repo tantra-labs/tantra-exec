@@ -1,0 +1,349 @@
+//! Order-book reconciliation over a push [`ExecutionStream`].
+//!
+//! [`ReconcilingStream`] wraps a broker stream. On start, and after every
+//! transport reconnect, it diffs the broker order book against what the
+//! consumer has already seen and synthesizes the missed fills / terminal
+//! events, tagged [`EventSource::Reconciled`]. Fills whose client order id or
+//! price cannot be established surface as explicit `Unmatched` events.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use rust_decimal::Decimal;
+use tantra_core::uuid::Uuid;
+use tantra_core::{FillReport, Money, OrderStatus, Price, Quantity};
+
+use crate::correlation::{CorrelationKey, OrderCorrelationStore};
+use crate::error::BrokerError;
+use crate::executor::BrokerExecutor;
+use crate::stream::{BrokerExecutionEvent, ExecutionStream, UnmatchedOrderUpdate, UnmatchedReason};
+use crate::tag::DecodedOrderTag;
+use crate::types::OrderSnapshot;
+
+/// Above this many tracked orders, terminal orders are evicted.
+const KNOWN_PRUNE_THRESHOLD: usize = 16_384;
+const RECONCILED_NOTE: &str = "reconciled from order book";
+
+/// Where an event came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventSource {
+    /// Pushed live by the broker transport.
+    Stream,
+    /// Synthesized from an order-book diff.
+    Reconciled,
+}
+
+/// An execution event with its provenance.
+#[derive(Debug, Clone)]
+pub struct SourcedEvent {
+    /// The event.
+    pub event: BrokerExecutionEvent,
+    /// Its provenance.
+    pub source: EventSource,
+}
+
+#[derive(Debug, Clone)]
+struct KnownOrder {
+    status: OrderStatus,
+    filled: Decimal,
+    /// Sum of `price * quantity` over observed fills.
+    notional: Decimal,
+}
+
+impl Default for KnownOrder {
+    fn default() -> Self {
+        Self {
+            status: OrderStatus::PendingNew,
+            filled: Decimal::ZERO,
+            notional: Decimal::ZERO,
+        }
+    }
+}
+
+/// Stream wrapper that heals gaps by reconciling against the order book.
+pub struct ReconcilingStream<S> {
+    inner: S,
+    executor: Arc<dyn BrokerExecutor>,
+    store: Arc<dyn OrderCorrelationStore>,
+    account: String,
+    known: HashMap<String, KnownOrder>,
+    pending: VecDeque<SourcedEvent>,
+    needs_reconcile: bool,
+}
+
+impl<S: ExecutionStream> ReconcilingStream<S> {
+    /// Wrap `inner`; the first poll reconciles against the order book.
+    pub fn new(
+        inner: S,
+        executor: Arc<dyn BrokerExecutor>,
+        store: Arc<dyn OrderCorrelationStore>,
+        account: impl Into<String>,
+    ) -> Self {
+        Self {
+            inner,
+            executor,
+            store,
+            account: account.into(),
+            known: HashMap::new(),
+            pending: VecDeque::new(),
+            needs_reconcile: true,
+        }
+    }
+
+    /// Seed the consumer's persisted view of an order after a restart.
+    pub fn seed_known(
+        &mut self,
+        order_id: impl Into<String>,
+        status: OrderStatus,
+        filled: Quantity,
+        average_price: Option<Price>,
+    ) {
+        let order_id = order_id.into();
+        let filled_d = filled.value();
+        let notional = average_price
+            .map(|p| p.value() * filled_d)
+            .unwrap_or(Decimal::ZERO);
+        self.inner.seed_cumulative_fill(&order_id, filled);
+        self.known.insert(
+            order_id,
+            KnownOrder {
+                status,
+                filled: filled_d,
+                notional,
+            },
+        );
+    }
+
+    fn key(&self, order_id: &str) -> CorrelationKey {
+        CorrelationKey::new(self.account.clone(), order_id)
+    }
+
+    fn resolve_client(&self, snap: &OrderSnapshot) -> Result<Option<Uuid>, BrokerError> {
+        if let Some(id) = snap.client_order_id {
+            return Ok(Some(id));
+        }
+        if let Some(id) = snap
+            .tag
+            .as_deref()
+            .and_then(DecodedOrderTag::decode)
+            .and_then(|t| t.exact_uuid())
+        {
+            return Ok(Some(id));
+        }
+        self.store.resolve(&self.key(&snap.order_id))
+    }
+
+    fn push(&mut self, event: BrokerExecutionEvent) {
+        self.pending.push_back(SourcedEvent {
+            event,
+            source: EventSource::Reconciled,
+        });
+    }
+
+    /// Diff the broker order book against the known view and queue the
+    /// missed events. Returns the number of queued events.
+    pub async fn reconcile(&mut self) -> Result<usize, BrokerError> {
+        let book = self.executor.fetch_order_book().await?;
+        let before = self.pending.len();
+        for snap in book {
+            self.reconcile_one(snap)?;
+        }
+        if self.known.len() > KNOWN_PRUNE_THRESHOLD {
+            self.known.retain(|_, k| !k.status.is_terminal());
+        }
+        Ok(self.pending.len() - before)
+    }
+
+    fn reconcile_one(&mut self, snap: OrderSnapshot) -> Result<(), BrokerError> {
+        let client = self.resolve_client(&snap)?;
+        let key = self.key(&snap.order_id);
+        if let Some(id) = client {
+            self.store.record(&key, id)?;
+        }
+        let mut state = self.known.get(&snap.order_id).cloned().unwrap_or_default();
+        let new_filled = snap.filled_quantity.value();
+
+        if new_filled > state.filled {
+            let delta = new_filled - state.filled;
+            let unmatched = |reason| {
+                BrokerExecutionEvent::Unmatched(UnmatchedOrderUpdate {
+                    order_id: snap.order_id.clone(),
+                    tag: snap.tag.clone(),
+                    status: snap.status,
+                    cumulative_filled: snap.filled_quantity,
+                    reason,
+                    timestamp: snap.timestamp,
+                })
+            };
+            let avg = snap.average_price.map(|p| p.value());
+            match client {
+                None => {
+                    self.push(unmatched(UnmatchedReason::UnknownOrder));
+                    state.notional = avg.map(|a| a * new_filled).unwrap_or(state.notional);
+                }
+                Some(client_order_id) => {
+                    let derived = avg
+                        .and_then(|a| a.checked_mul(new_filled))
+                        .and_then(|total| total.checked_sub(state.notional))
+                        .and_then(|missed| missed.checked_div(delta))
+                        .filter(|p| !p.is_sign_negative())
+                        .and_then(|p| Price::try_new(p).ok())
+                        .zip(Quantity::try_new(delta).ok());
+                    match derived {
+                        None => {
+                            self.push(unmatched(UnmatchedReason::MissingFillPrice));
+                            state.notional = avg.map(|a| a * new_filled).unwrap_or(state.notional);
+                        }
+                        Some((price, quantity)) => {
+                            let fill = FillReport {
+                                fill_id: format!("{}:{}", snap.order_id, new_filled.normalize()),
+                                order_id: snap.order_id.clone(),
+                                client_order_id,
+                                instrument: snap.instrument.clone(),
+                                side: snap.side,
+                                price,
+                                quantity,
+                                algo_id: String::new(),
+                                timestamp: snap.timestamp,
+                                correlation_id: None,
+                                client_id: None,
+                                account_id: None,
+                                fee: Money::zero_inr(),
+                                fee_breakdown: None,
+                                trace_context: None,
+                            };
+                            self.push(BrokerExecutionEvent::Fill(fill));
+                            state.notional = avg
+                                .map(|a| a * new_filled)
+                                .unwrap_or(state.notional + price.value() * delta);
+                        }
+                    }
+                }
+            }
+            state.filled = new_filled;
+            self.inner
+                .seed_cumulative_fill(&snap.order_id, snap.filled_quantity);
+        }
+
+        if !state.status.is_terminal() {
+            match snap.status {
+                OrderStatus::Cancelled => self.push(BrokerExecutionEvent::OrderCancelled {
+                    order_id: snap.order_id.clone(),
+                    reason: Some(RECONCILED_NOTE.into()),
+                }),
+                OrderStatus::Expired => self.push(BrokerExecutionEvent::OrderCancelled {
+                    order_id: snap.order_id.clone(),
+                    reason: Some(format!("expired ({RECONCILED_NOTE})")),
+                }),
+                OrderStatus::Rejected => self.push(BrokerExecutionEvent::OrderRejected {
+                    order_id: Some(snap.order_id.clone()),
+                    reason: RECONCILED_NOTE.into(),
+                }),
+                _ => {}
+            }
+        }
+        state.status = snap.status;
+        if snap.status.is_terminal() {
+            self.store.remove(&key)?;
+        }
+        self.known.insert(snap.order_id, state);
+        Ok(())
+    }
+
+    fn track_stream_event(&mut self, event: &BrokerExecutionEvent) {
+        match event {
+            BrokerExecutionEvent::Fill(fill) => {
+                let k = self.known.entry(fill.order_id.clone()).or_default();
+                k.filled += fill.quantity.value();
+                k.notional += fill.price.value() * fill.quantity.value();
+                if !k.status.is_terminal() {
+                    k.status = OrderStatus::PartiallyFilled;
+                }
+                if !fill.client_order_id.is_nil() {
+                    let key = CorrelationKey::new(self.account.clone(), fill.order_id.clone());
+                    if let Err(err) = self.store.record(&key, fill.client_order_id) {
+                        tracing::warn!(%err, order_id = %key.broker_order_id, "order correlation store write failed");
+                    }
+                }
+            }
+            BrokerExecutionEvent::OrderAck(ack) => {
+                let k = self.known.entry(ack.order_id.clone()).or_default();
+                k.status = ack.status;
+                if !ack.client_order_id.is_nil() {
+                    let key = CorrelationKey::new(self.account.clone(), ack.order_id.clone());
+                    if let Err(err) = self.store.record(&key, ack.client_order_id) {
+                        tracing::warn!(%err, order_id = %key.broker_order_id, "order correlation store write failed");
+                    }
+                }
+            }
+            BrokerExecutionEvent::OrderCancelled { order_id, .. } => {
+                self.known.remove(order_id);
+                if let Err(err) = self.store.remove(&self.key(order_id)) {
+                    tracing::warn!(%err, %order_id, "order correlation store remove failed");
+                }
+            }
+            BrokerExecutionEvent::OrderRejected {
+                order_id: Some(order_id),
+                ..
+            } => {
+                self.known.remove(order_id);
+                if let Err(err) = self.store.remove(&self.key(order_id)) {
+                    tracing::warn!(%err, %order_id, "order correlation store remove failed");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn run_reconcile(&mut self) -> Result<(), BrokerError> {
+        self.needs_reconcile = false;
+        if let Err(e) = self.reconcile().await {
+            self.needs_reconcile = true;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Next event with provenance. Reconciled events precede live ones.
+    pub async fn next_sourced(&mut self) -> Result<SourcedEvent, BrokerError> {
+        loop {
+            if self.needs_reconcile || self.inner.take_reconnected() {
+                self.run_reconcile().await?;
+            }
+            if let Some(ev) = self.pending.pop_front() {
+                return Ok(ev);
+            }
+            let event = self.inner.next_event().await?;
+            if self.inner.take_reconnected() {
+                self.run_reconcile().await?;
+                self.track_stream_event(&event);
+                self.pending.push_back(SourcedEvent {
+                    event,
+                    source: EventSource::Stream,
+                });
+                continue;
+            }
+            self.track_stream_event(&event);
+            return Ok(SourcedEvent {
+                event,
+                source: EventSource::Stream,
+            });
+        }
+    }
+}
+
+#[async_trait]
+impl<S: ExecutionStream> ExecutionStream for ReconcilingStream<S> {
+    async fn next_event(&mut self) -> Result<BrokerExecutionEvent, BrokerError> {
+        self.next_sourced().await.map(|s| s.event)
+    }
+
+    fn take_reconnected(&mut self) -> bool {
+        self.inner.take_reconnected()
+    }
+
+    fn seed_cumulative_fill(&mut self, order_id: &str, cumulative_filled: Quantity) {
+        self.inner.seed_cumulative_fill(order_id, cumulative_filled);
+    }
+}

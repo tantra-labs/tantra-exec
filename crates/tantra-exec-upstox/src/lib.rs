@@ -655,6 +655,7 @@ impl BrokerExecutor for UpstoxExecutor {
                     .and_then(DecodedOrderTag::decode)
                     .and_then(|decoded| decoded.exact_uuid());
                 Ok(OrderSnapshot {
+                    average_price: None,
                     order_id: o.order_id.clone(),
                     client_order_id,
                     exchange_order_id: o.exchange_order_id.clone(),

@@ -89,6 +89,7 @@ async fn find_by_client_order_id_matches_exact_and_compact_wire_tags() {
     let compact_cid = Uuid::new_v4();
     let compact_tag = OrderTag::new(compact_cid, "algo-kite").wire_tag_20();
     let snapshot = OrderSnapshot {
+        average_price: None,
         order_id: "KITE-999".into(),
         client_order_id: None,
         exchange_order_id: None,

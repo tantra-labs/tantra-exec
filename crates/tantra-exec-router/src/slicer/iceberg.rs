@@ -206,7 +206,7 @@ async fn await_leg_terminal(
             continue;
         }
         match event {
-            BrokerExecutionEvent::OrderAck(_) => {}
+            BrokerExecutionEvent::OrderAck(_) | BrokerExecutionEvent::Unmatched(_) => {}
             BrokerExecutionEvent::Fill(FillReport { quantity, .. }) => {
                 filled += quantity.value();
                 if filled >= target {

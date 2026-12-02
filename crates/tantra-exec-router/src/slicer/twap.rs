@@ -289,7 +289,7 @@ async fn await_leg(
                 continue;
             }
             match event {
-                BrokerExecutionEvent::OrderAck(_) => {}
+                BrokerExecutionEvent::OrderAck(_) | BrokerExecutionEvent::Unmatched(_) => {}
                 BrokerExecutionEvent::Fill(FillReport { quantity, .. }) => {
                     leg_filled += quantity.value();
                     remaining -= quantity.value();

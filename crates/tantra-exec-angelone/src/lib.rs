@@ -201,6 +201,7 @@ fn parse_order_snapshot(row: &Value) -> Result<OrderSnapshot, BrokerError> {
         .and_then(DecodedOrderTag::decode)
         .and_then(|decoded| decoded.exact_uuid());
     Ok(OrderSnapshot {
+        average_price: None,
         order_id: row
             .get("orderid")
             .and_then(Value::as_str)

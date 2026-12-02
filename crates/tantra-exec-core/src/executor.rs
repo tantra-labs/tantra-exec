@@ -654,6 +654,7 @@ impl BrokerExecutor for MockBrokerExecutor {
         for (order_id, state) in lock.iter() {
             let req = &state.request;
             book.push(OrderSnapshot {
+                average_price: None,
                 order_id: order_id.clone(),
                 client_order_id: Some(req.client_order_id),
                 exchange_order_id: Some(format!("EX-{order_id}")),

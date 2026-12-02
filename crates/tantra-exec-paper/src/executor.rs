@@ -201,6 +201,7 @@ impl BrokerExecutor for PaperExchangeExecutor {
         let mut book = Vec::new();
         for (order_id, working) in exchange.working_orders() {
             book.push(OrderSnapshot {
+                average_price: None,
                 order_id: order_id.clone(),
                 client_order_id: Some(working.client_order_id),
                 exchange_order_id: Some(format!("EX-{order_id}")),
