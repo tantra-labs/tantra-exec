@@ -14,7 +14,7 @@ This plan makes submission idempotent with an explicit unknown-outcome state, ma
 | Gap | Title | Kind | Severity |
 |---|---|---|---|
 | [0004 (closed)](../gaps/README.md#closed-gaps) | Idempotent submit and unknown-outcome handling | design-flaw | closed |
-| [0005](../gaps/0005-durable-order-id-map-and-reconcile.md) | Durable order-id map and reconcile on reconnect | design-flaw | high |
+| 0005 | Durable order-id map and reconcile on reconnect | design-flaw | high — **closed 2026-12-02** (`686d92f`..`f1dffbd`; durable store: `tantra-runtime` gap 0052) |
 | [0006](../gaps/0006-slicer-durable-state-and-clock.md) | Slicer durable parent state and injected clock | design-flaw | high |
 | [0007](../gaps/0007-secret-types-redaction-zeroize.md) | Secret types: redaction and zeroize | design-flaw | high |
 | [0008](../gaps/0008-session-token-lifecycle.md) | Session token lifecycle and refresh | design-flaw | high |

@@ -1,20 +1,17 @@
 # HANDOFF — tantra-exec
 
-**Status**: Plan 0005 implemented 2026-11-28 (gap 0013: `cebb4ba` core + paper, `5a2f242` Zerodha);
-follow-up gap 0014 (paper SPAN margin) open; design-review gaps 0005–0012 open.
-**Date**: 2026-11-28 · Repo: `tantra-exec` · Branch: `main`
+**Status**: Gap 0005 closed 2026-12-02 (`686d92f`, `8ce565e`, `35334df`, `f1dffbd`); gap 0014
+(paper SPAN margin) and design-review gaps 0006–0012 open.
+**Date**: 2026-12-02 · Repo: `tantra-exec` · Branch: `main`
 
 ## Phase / Slice Status
 
-- **Plan 0005** (root plan 0024 Phase 1 L2):
-  - `cebb4ba` — `BrokerExecutor::estimate_basket_margin` → `BasketMarginEstimate` (default
-    `InvalidRequest`; forwarded by `Arc`, `RiskGatedExecutor`, `RateLimitedBroker`);
-    `sequence_hedged_spread_legs` (fill-gated waves: all buys, then all sells);
-    `PaperExchange::deposit_cash` + `CashDeposit` tape; paper basket margin for cash-debit legs.
-  - `5a2f242` — Zerodha `POST /margins/basket?consider_positions=true&mode=compact` with an exact
-    decimal JSON body; `request_kite` takes a `KiteBody`.
-- Earlier: plan 0003 paper exchange (E1–E9, golden parity tape `tests/golden/paper_golden.json`),
-  `SimExecutionPort`, Angel One adapter — see git history.
+- **Gap 0005** (root gap 0010): `OrderCorrelationStore` port + in-memory store,
+  `BrokerExecutionEvent::Unmatched` (no nil-UUID attribution on any stream or postback path),
+  `ReconcilingStream` (order-book diff on start/reconnect), SOR ownership eviction + `rehydrate()`.
+  Durable store and runtime wiring are `tantra-runtime` gap 0052.
+- Earlier: plan 0005 (basket margin, spread sequencing, paper deposits: `cebb4ba`, `5a2f242`),
+  plan 0003 paper exchange, Angel One adapter — see git history.
 
 ## Decisions & Discoveries
 
@@ -28,11 +25,14 @@ follow-up gap 0014 (paper SPAN margin) open; design-review gaps 0005–0012 open
   Angel One keep the default (not implemented).
 - Paper cash is aggregate per `AccountId`, INR-only; no wall clock inside `PaperExchange`.
 - WASM: exec-core declares a trimmed tokio; exec-paper adds wasm-target `getrandom` features.
+- `BrokerExecutionEvent` gained `Unmatched`; nothing outside this repo matches it today, so the new
+  variant was safe (unlike `BrokerError` / `ExchangeEvent`, see above).
+- Adapter fill ids are `{order_id}:{cumulative}`; `ReconcilingStream`, the SOR and the ledger's
+  fill-id dedupe all rely on that convention.
 
 ## Immediate Next Step
 
-- Root plan 0024 Phase 2 consumers (tantra-runtime plan 0014 `CashFlowSchedule` backtest uses
-  `deposit_cash`), or gap 0014 / design-review gaps 0005–0012.
+- Design-review gaps 0006–0012 or gap 0014; consumer wiring of gap 0005 is `tantra-runtime` gap 0052.
 
 ## Operating Invariants
 

@@ -26,5 +26,5 @@ After a crash or failover a TWAP can resubmit already-sent legs or exceed the pa
 
 ## Related
 
-- [0004 (closed)](README.md#closed-gaps), [0005](0005-durable-order-id-map-and-reconcile.md).
+- [0004 (closed)](README.md#closed-gaps), 0005 (closed `f1dffbd`).
 - Plan 0004 R4 (drain policy for open slicer legs and bracket stops).
