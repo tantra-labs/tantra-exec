@@ -16,6 +16,14 @@ use tantra_exec_zerodha::{
     verify_postback_checksum,
 };
 
+fn client_uuid() -> uuid::Uuid {
+    uuid::Uuid::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0)
+}
+
+fn tagged() -> String {
+    tantra_exec_core::OrderTag::encode_uuid_full(client_uuid())
+}
+
 fn sample_postback(status: &str, filled: i64, checksum: String) -> Value {
     json!({
         "user_id": "AB1234",
@@ -50,7 +58,7 @@ fn sample_postback(status: &str, filled: i64, checksum: String) -> Value {
         "cancelled_quantity": 0,
         "market_protection": 0,
         "meta": {},
-        "tag": "algo-m2",
+        "tag": tagged(),
         "guid": "XXXXXX"
     })
 }
@@ -105,14 +113,15 @@ fn decode_emits_fill_with_delta_tracking() {
         25,
         postback_checksum(secret, "220303000308932", "2022-03-03 09:24:25"),
     );
-    let events = decode_postback_payload(&frame, secret, &mut fills).expect("events");
+    let events = decode_postback_payload(&frame, secret, &mut fills, None).expect("events");
     assert_eq!(events.len(), 1);
     match &events[0] {
         BrokerExecutionEvent::Fill(fill) => {
             assert_eq!(fill.quantity.value().to_string(), "25");
             assert_eq!(fill.price.value().to_string(), "470.25");
             assert_eq!(fill.order_id, "220303000308932");
-            assert_eq!(fill.algo_id, "algo-m2");
+            assert_eq!(fill.algo_id, tagged());
+            assert_eq!(fill.client_order_id, client_uuid());
             assert_eq!(fill.side, tantra_core::OrderSide::Buy);
             assert_eq!(
                 fill.timestamp.format("%Y-%m-%dT%H:%M:%S").to_string(),
@@ -123,7 +132,7 @@ fn decode_emits_fill_with_delta_tracking() {
     }
 
     // Same cumulative level again (a modify-triggered UPDATE) → no event.
-    let events = decode_postback_payload(&frame, secret, &mut fills).expect("events");
+    let events = decode_postback_payload(&frame, secret, &mut fills, None).expect("events");
     assert_eq!(events.len(), 0, "delta zero must not emit a duplicate fill");
 
     // Completion arrives with filled=100 → delta 75.
@@ -132,7 +141,8 @@ fn decode_emits_fill_with_delta_tracking() {
         100,
         postback_checksum(secret, "220303000308932", "2022-03-03 09:24:25"),
     );
-    let events = decode_postback_payload(&frame_complete, secret, &mut fills).expect("events");
+    let events =
+        decode_postback_payload(&frame_complete, secret, &mut fills, None).expect("events");
     match &events[0] {
         BrokerExecutionEvent::Fill(fill) => assert_eq!(fill.quantity.value().to_string(), "75"),
         other => panic!("expected fill, got {other:?}"),
@@ -150,7 +160,7 @@ fn decode_maps_rejection_and_cancellation() {
         0,
         postback_checksum(secret, "220303000308932", ts),
     );
-    let events = decode_postback_payload(&rejected, secret, &mut fills).expect("events");
+    let events = decode_postback_payload(&rejected, secret, &mut fills, None).expect("events");
     match &events[0] {
         BrokerExecutionEvent::OrderRejected { order_id, reason } => {
             assert_eq!(order_id.as_deref(), Some("220303000308932"));
@@ -164,7 +174,7 @@ fn decode_maps_rejection_and_cancellation() {
         0,
         postback_checksum(secret, "220303000308932", ts),
     );
-    let events = decode_postback_payload(&cancelled, secret, &mut fills).expect("events");
+    let events = decode_postback_payload(&cancelled, secret, &mut fills, None).expect("events");
     match &events[0] {
         BrokerExecutionEvent::OrderCancelled { order_id, .. } => {
             assert_eq!(order_id, "220303000308932");
@@ -181,19 +191,19 @@ fn decode_rejects_missing_or_bad_checksum() {
     let mut frame = sample_postback("COMPLETE", 100, "valid".into());
     frame["checksum"] = Value::Null;
     assert!(matches!(
-        decode_postback_payload(&frame, secret, &mut fills),
+        decode_postback_payload(&frame, secret, &mut fills, None),
         Err(BrokerError::InvalidRequest(_))
     ));
 
     let forged = sample_postback("COMPLETE", 100, postback_checksum(secret, "X", "Y"));
     assert!(matches!(
-        decode_postback_payload(&forged, secret, &mut fills),
+        decode_postback_payload(&forged, secret, &mut fills, None),
         Err(BrokerError::Auth(_))
     ));
 
     let bad_shape = json!("not-an-object");
     assert!(matches!(
-        decode_postback_payload(&bad_shape, secret, &mut fills),
+        decode_postback_payload(&bad_shape, secret, &mut fills, None),
         Err(BrokerError::InvalidRequest(_))
     ));
 }
@@ -215,7 +225,7 @@ fn decode_accepts_batched_arrays_of_postbacks() {
             postback_checksum(secret, "220303000308932", ts)
         )
     ]);
-    let events = decode_postback_payload(&batch, secret, &mut fills).expect("batch events");
+    let events = decode_postback_payload(&batch, secret, &mut fills, None).expect("batch events");
     assert_eq!(events.len(), 2);
     assert!(matches!(events[0], BrokerExecutionEvent::Fill(_)));
     assert!(matches!(
@@ -306,4 +316,56 @@ async fn webhook_delivers_fill_and_forgeries_get_rejected() {
         .expect("health");
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.text().await.unwrap(), "ok");
+}
+
+#[test]
+fn untagged_fill_without_store_is_unmatched_never_nil() {
+    let secret = "SECRET";
+    let mut fills = HashMap::new();
+    let mut frame = sample_postback(
+        "COMPLETE",
+        100,
+        postback_checksum(secret, "220303000308932", "2022-03-03 09:24:25"),
+    );
+    frame["tag"] = Value::Null;
+    let events = decode_postback_payload(&frame, secret, &mut fills, None).expect("events");
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        BrokerExecutionEvent::Unmatched(update) => {
+            assert_eq!(update.order_id, "220303000308932");
+            assert_eq!(
+                update.reason,
+                tantra_exec_core::UnmatchedReason::UnknownOrder
+            );
+            assert_eq!(update.status, tantra_core::OrderStatus::Filled);
+            assert_eq!(update.cumulative_filled.value().to_string(), "100");
+        }
+        other => panic!("expected unmatched, got {other:?}"),
+    }
+}
+
+#[test]
+fn untagged_fill_resolves_through_correlation_store() {
+    use tantra_exec_core::{CorrelationKey, InMemoryOrderCorrelationStore, OrderCorrelationStore};
+    let secret = "SECRET";
+    let store = InMemoryOrderCorrelationStore::default();
+    store
+        .record(
+            &CorrelationKey::new("acct", "220303000308932"),
+            client_uuid(),
+        )
+        .expect("record");
+    let mut fills = HashMap::new();
+    let mut frame = sample_postback(
+        "COMPLETE",
+        100,
+        postback_checksum(secret, "220303000308932", "2022-03-03 09:24:25"),
+    );
+    frame["tag"] = Value::Null;
+    let events = decode_postback_payload(&frame, secret, &mut fills, Some((&store, "acct")))
+        .expect("events");
+    match &events[0] {
+        BrokerExecutionEvent::Fill(fill) => assert_eq!(fill.client_order_id, client_uuid()),
+        other => panic!("expected fill, got {other:?}"),
+    }
 }

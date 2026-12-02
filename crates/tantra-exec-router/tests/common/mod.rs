@@ -45,6 +45,7 @@ pub struct MockBroker {
     pub cancellations: Arc<Mutex<Vec<String>>>,
     pub book: Arc<Mutex<Vec<OrderSnapshot>>>,
     pub book_queries: Arc<Mutex<usize>>,
+    pub fail_book: Arc<Mutex<bool>>,
 }
 
 impl MockBroker {
@@ -64,6 +65,7 @@ impl MockBroker {
             cancellations: Arc::new(Mutex::new(Vec::new())),
             book: Arc::new(Mutex::new(Vec::new())),
             book_queries: Arc::new(Mutex::new(0)),
+            fail_book: Arc::new(Mutex::new(false)),
         }
     }
 
@@ -207,6 +209,9 @@ impl BrokerExecutor for MockBroker {
 
     async fn fetch_order_book(&self) -> Result<Vec<OrderSnapshot>, BrokerError> {
         *self.book_queries.lock().unwrap() += 1;
+        if *self.fail_book.lock().unwrap() {
+            return Err(BrokerError::Transport("order book unavailable".into()));
+        }
         Ok(self.book.lock().unwrap().clone())
     }
 

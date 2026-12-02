@@ -28,17 +28,22 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
-use tantra_core::{FillReport, InstrumentId, Money, OrderSide, Price, Quantity};
+use tantra_core::{FillReport, InstrumentId, Money, OrderSide, OrderStatus, Price, Quantity};
 use tantra_exec_auth::crypto::sha256_hex;
 use tantra_exec_core::{
-    BrokerError, BrokerExecutionEvent, ChannelExecutionStream, ExecutionEventSink,
+    BrokerError, BrokerExecutionEvent, ChannelExecutionStream, CorrelationKey, DecodedOrderTag,
+    ExecutionEventSink, OrderCorrelationStore, UnmatchedOrderUpdate, UnmatchedReason,
 };
+
+/// Correlation lookup handed to the decoder: store plus the account name the
+/// postbacks belong to.
+pub type PostbackCorrelation<'a> = Option<(&'a dyn OrderCorrelationStore, &'a str)>;
 
 /// Default postback route path.
 pub const POSTBACK_DEFAULT_PATH: &str = "/postback";
 
 /// Postback listener configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PostbackConfig {
     /// Bind address of the webhook server.
     pub addr: SocketAddr,
@@ -46,6 +51,20 @@ pub struct PostbackConfig {
     pub path: String,
     /// Kite Connect API secret used for checksum verification.
     pub api_secret: String,
+    /// Optional `(store, account)` used to resolve a fill's client order id
+    /// when the postback tag is not an exact client UUID.
+    pub correlation: Option<(Arc<dyn OrderCorrelationStore>, String)>,
+}
+
+impl std::fmt::Debug for PostbackConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostbackConfig")
+            .field("addr", &self.addr)
+            .field("path", &self.path)
+            .field("api_secret", &"[REDACTED]")
+            .field("correlation", &self.correlation.is_some())
+            .finish()
+    }
 }
 
 impl PostbackConfig {
@@ -55,7 +74,19 @@ impl PostbackConfig {
             addr,
             path: POSTBACK_DEFAULT_PATH.to_string(),
             api_secret: api_secret.into(),
+            correlation: None,
         }
+    }
+
+    /// Resolve fill client ids through `store`, scoped to broker `account`.
+    #[must_use]
+    pub fn with_correlation_store(
+        mut self,
+        store: Arc<dyn OrderCorrelationStore>,
+        account: impl Into<String>,
+    ) -> Self {
+        self.correlation = Some((store, account.into()));
+        self
     }
 }
 
@@ -149,9 +180,10 @@ pub struct KitePostback {
     pub status_message_raw: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct PostbackState {
     api_secret: String,
+    correlation: Option<(Arc<dyn OrderCorrelationStore>, String)>,
     events: ExecutionEventSink,
     /// cumulative filled quantity per broker order id (for UPDATE deltas)
     fills: Arc<Mutex<HashMap<String, u64>>>,
@@ -173,6 +205,7 @@ impl PostbackListener {
             addr,
             path,
             api_secret,
+            correlation,
         } = config;
         let listener = TcpListener::bind(addr)
             .await
@@ -183,6 +216,7 @@ impl PostbackListener {
         let (stream, sink) = ChannelExecutionStream::channel(4096);
         let state = Arc::new(PostbackState {
             api_secret,
+            correlation,
             events: sink,
             fills: Arc::new(Mutex::new(HashMap::new())),
         });
@@ -221,7 +255,11 @@ async fn handle_postback(State(state): State<Arc<PostbackState>>, body: Bytes) -
         }
     };
     let mut fills = state.fills.lock().await;
-    let mutations = decode_postback_payload(&payload, &state.api_secret, &mut fills);
+    let correlation = state
+        .correlation
+        .as_ref()
+        .map(|(store, account)| (store.as_ref(), account.as_str()));
+    let mutations = decode_postback_payload(&payload, &state.api_secret, &mut fills, correlation);
     let events = match mutations {
         Ok(events) => events,
         Err(BrokerError::InvalidRequest(msg)) => {
@@ -256,6 +294,7 @@ pub fn decode_postback_payload(
     payload: &Value,
     api_secret: &str,
     fills: &mut HashMap<String, u64>,
+    correlation: PostbackCorrelation<'_>,
 ) -> Result<Vec<BrokerExecutionEvent>, BrokerError> {
     let items: Vec<&Value> = match payload {
         Value::Array(items) => items.iter().collect(),
@@ -271,7 +310,7 @@ pub fn decode_postback_payload(
         let pb: KitePostback = serde_json::from_value(item.clone())
             .map_err(|e| BrokerError::InvalidRequest(format!("malformed postback: {e}")))?;
         verify_postback(&pb, api_secret)?;
-        if let Some(event) = postback_to_event(&pb, fills) {
+        if let Some(event) = postback_to_event(&pb, fills, correlation) {
             events.push(event);
         }
     }
@@ -293,6 +332,7 @@ fn verify_postback(pb: &KitePostback, api_secret: &str) -> Result<(), BrokerErro
 fn postback_to_event(
     pb: &KitePostback,
     fills: &mut HashMap<String, u64>,
+    correlation: PostbackCorrelation<'_>,
 ) -> Option<BrokerExecutionEvent> {
     let status = pb.status.as_deref().unwrap_or_default().to_uppercase();
     let reason = pb
@@ -313,12 +353,25 @@ fn postback_to_event(
                 return None;
             }
             let delta = filled - prev;
+            let timestamp = wire_time(&pb.order_timestamp);
+            let Some(client_order_id) = resolve_client_id(pb, correlation) else {
+                return Some(BrokerExecutionEvent::Unmatched(UnmatchedOrderUpdate {
+                    order_id: pb.order_id.clone(),
+                    tag: pb.tag.clone(),
+                    status: if status == "COMPLETE" {
+                        OrderStatus::Filled
+                    } else {
+                        OrderStatus::PartiallyFilled
+                    },
+                    cumulative_filled: Quantity::from_u64(filled),
+                    reason: UnmatchedReason::UnknownOrder,
+                    timestamp,
+                }));
+            };
             Some(BrokerExecutionEvent::Fill(FillReport {
                 fill_id: format!("{}:{filled}", pb.order_id),
                 order_id: pb.order_id.clone(),
-                // Postbacks carry no client correlation id; the OMS resolves
-                // ownership by broker order id.
-                client_order_id: uuid::Uuid::nil(),
+                client_order_id,
                 instrument: InstrumentId::try_new(
                     exchange_of(pb.exchange.as_deref()),
                     pb.tradingsymbol.clone().unwrap_or_default(),
@@ -328,7 +381,7 @@ fn postback_to_event(
                 price: position_price(pb.average_price.as_ref(), pb.price.as_ref()),
                 quantity: Quantity::from_u64(delta),
                 algo_id: pb.tag.clone().unwrap_or_default(),
-                timestamp: wire_time(&pb.order_timestamp),
+                timestamp,
                 correlation_id: None,
                 client_id: None,
                 account_id: None,
@@ -346,6 +399,37 @@ fn postback_to_event(
             reason,
         }),
         _ => None,
+    }
+}
+
+/// Client order id for a postback: the order tag's exact UUID when present
+/// (recorded back into the store), else the correlation store entry.
+fn resolve_client_id(
+    pb: &KitePostback,
+    correlation: PostbackCorrelation<'_>,
+) -> Option<uuid::Uuid> {
+    let key = correlation
+        .map(|(store, account)| (store, CorrelationKey::new(account, pb.order_id.clone())));
+    let from_tag = pb
+        .tag
+        .as_deref()
+        .and_then(DecodedOrderTag::decode)
+        .and_then(|decoded| decoded.exact_uuid());
+    if let Some(id) = from_tag {
+        if let Some((store, key)) = &key
+            && let Err(error) = store.record(key, id)
+        {
+            tracing::warn!(%error, order_id = %pb.order_id, "postback correlation record failed");
+        }
+        return Some(id);
+    }
+    let (store, key) = key?;
+    match store.resolve(&key) {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::warn!(%error, order_id = %pb.order_id, "postback correlation resolve failed");
+            None
+        }
     }
 }
 

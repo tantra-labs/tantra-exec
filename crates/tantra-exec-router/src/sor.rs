@@ -30,6 +30,11 @@
 //! The ownership ledger maps every broker order ID back to its account for
 //! [`ResilientRouter::record_fill_for_order`],
 //! [`ResilientRouter::route_modify`], and [`ResilientRouter::route_cancel`].
+//! The ledger is bounded to live orders: feed every stream event to
+//! [`ResilientRouter::observe_event`] and terminal orders are evicted. After a
+//! restart or broker reconnect, [`ResilientRouter::rehydrate`] rebuilds it from
+//! each account's order book (open orders only), and an optional
+//! [`OrderCorrelationStore`] keeps broker order id → client order id durable.
 //!
 //! Pre-trade SEBI risk gating stays upstream of this layer: wrap registry
 //! executors in [`tantra_exec_core::RiskGatedExecutor`], or use the legacy
@@ -43,7 +48,10 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 
 use tantra_core::{OrderAck, OrderRequest, Price, Quantity};
-use tantra_exec_core::{BrokerError, BrokerExecutor, ProductType};
+use tantra_exec_core::{
+    BrokerError, BrokerExecutionEvent, BrokerExecutor, CorrelationKey, DecodedOrderTag,
+    OrderCorrelationStore, ProductType,
+};
 
 use crate::cost::BrokerCostModel;
 use crate::health::{CircuitState, HealthTracker};
@@ -132,6 +140,19 @@ pub struct ResilientRouter {
     registered: Mutex<Vec<Arc<BrokerRegistration>>>,
     /// Broker order ID → owning account (stateful modify/cancel/fill paths).
     ownership: Mutex<HashMap<String, String>>,
+    /// Optional durable broker order id → client order id map.
+    correlation: Option<Arc<dyn OrderCorrelationStore>>,
+}
+
+/// Outcome of [`ResilientRouter::rehydrate`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RehydrateReport {
+    /// Open orders now owned.
+    pub owned: usize,
+    /// Terminal orders found (and released).
+    pub released: usize,
+    /// `(account, error text)` for accounts whose order book fetch failed.
+    pub failed: Vec<(String, String)>,
 }
 
 impl Default for ResilientRouter {
@@ -147,7 +168,121 @@ impl ResilientRouter {
             config,
             registered: Mutex::new(Vec::new()),
             ownership: Mutex::new(HashMap::new()),
+            correlation: None,
         }
+    }
+
+    /// Attach a correlation store recording broker order id → client id.
+    #[must_use]
+    pub fn with_correlation_store(mut self, store: Arc<dyn OrderCorrelationStore>) -> Self {
+        self.correlation = Some(store);
+        self
+    }
+
+    fn own(&self, account: &str, order_id: &str, client_order_id: Option<uuid::Uuid>) {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(order_id.to_string(), account.to_string());
+        if let (Some(store), Some(id)) = (&self.correlation, client_order_id)
+            && !id.is_nil()
+            && let Err(error) = store.record(&CorrelationKey::new(account, order_id), id)
+        {
+            tracing::warn!(%error, order_id, "correlation record failed");
+        }
+    }
+
+    /// Drop ownership of `order_id` (and its correlation entry). Returns
+    /// whether it was owned.
+    pub fn release_order(&self, order_id: &str) -> bool {
+        let owner = self
+            .ownership
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(order_id);
+        let Some(account) = owner else {
+            return false;
+        };
+        if let Some(store) = &self.correlation
+            && let Err(error) = store.remove(&CorrelationKey::new(account, order_id))
+        {
+            tracing::warn!(%error, order_id, "correlation remove failed");
+        }
+        true
+    }
+
+    /// Number of orders currently owned.
+    pub fn tracked_orders(&self) -> usize {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Feed one broker stream event: terminal orders are released so the
+    /// ownership ledger stays bounded to live orders; fills credit OTR.
+    /// Consumers should pass every stream event through here.
+    pub fn observe_event(&self, event: &BrokerExecutionEvent) {
+        match event {
+            BrokerExecutionEvent::OrderCancelled { order_id, .. } => {
+                self.release_order(order_id);
+            }
+            BrokerExecutionEvent::OrderRejected {
+                order_id: Some(order_id),
+                ..
+            } => {
+                self.release_order(order_id);
+            }
+            BrokerExecutionEvent::OrderAck(ack) if ack.status.is_terminal() => {
+                self.release_order(&ack.order_id);
+            }
+            BrokerExecutionEvent::Fill(fill) => {
+                self.record_fill_for_order(&fill.order_id);
+            }
+            BrokerExecutionEvent::Unmatched(update) if update.status.is_terminal() => {
+                self.release_order(&update.order_id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Rebuild ownership from every account's broker order book. Call on
+    /// start (and after a broker reconnect): the order book plus order tags
+    /// are the durable source for ownership after a restart. Per-account
+    /// fetch failures are reported, not fatal.
+    pub async fn rehydrate(&self) -> RehydrateReport {
+        let registrations: Vec<Arc<BrokerRegistration>> = self
+            .registered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut report = RehydrateReport::default();
+        for registration in registrations {
+            match registration.executor.fetch_order_book().await {
+                Ok(book) => {
+                    for snapshot in book {
+                        if snapshot.status.is_terminal() {
+                            self.release_order(&snapshot.order_id);
+                            report.released += 1;
+                        } else {
+                            let client_id = snapshot.client_order_id.or_else(|| {
+                                snapshot
+                                    .tag
+                                    .as_deref()
+                                    .and_then(DecodedOrderTag::decode)
+                                    .and_then(|decoded| decoded.exact_uuid())
+                            });
+                            self.own(&registration.name, &snapshot.order_id, client_id);
+                            report.owned += 1;
+                        }
+                    }
+                }
+                Err(error) => report
+                    .failed
+                    .push((registration.name.clone(), error.to_string())),
+            }
+        }
+        report
     }
 
     /// Router-wide configuration.
@@ -315,10 +450,7 @@ impl ResilientRouter {
                     registration.health.record_latency(started.elapsed(), now);
                     registration.health.record_success(now);
                     registration.ledger.lock().unwrap().orders += 1;
-                    self.ownership
-                        .lock()
-                        .unwrap()
-                        .insert(ack.order_id.clone(), registration.name.clone());
+                    self.own(&registration.name, &ack.order_id, Some(ack.client_order_id));
                     return Ok(RoutedAck {
                         broker: registration.name.clone(),
                         ack,
@@ -339,10 +471,11 @@ impl ResilientRouter {
                         registration.health.record_latency(started.elapsed(), now);
                         registration.health.record_success(now);
                         registration.ledger.lock().unwrap().orders += 1;
-                        self.ownership
-                            .lock()
-                            .unwrap()
-                            .insert(snapshot.order_id.clone(), registration.name.clone());
+                        self.own(
+                            &registration.name,
+                            &snapshot.order_id,
+                            Some(client_order_id),
+                        );
                         let ack = OrderAck {
                             order_id: snapshot.order_id,
                             client_order_id,
