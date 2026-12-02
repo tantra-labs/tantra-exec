@@ -130,10 +130,12 @@ async fn partial_then_complete_emits_two_delta_fills() {
 }
 
 #[tokio::test]
-async fn duplicate_fill_frame_does_not_emit() {
+async fn duplicate_partial_fill_frame_does_not_emit() {
     let (tx, mut stream) = stream();
-    tx.send(fill_frame("110000001", "complete", "25")).unwrap();
-    tx.send(fill_frame("110000001", "complete", "25")).unwrap();
+    tx.send(fill_frame("110000001", "partial fill", "10"))
+        .unwrap();
+    tx.send(fill_frame("110000001", "partial fill", "10"))
+        .unwrap();
 
     let first = stream.next_event().await.unwrap();
     assert!(matches!(first, BrokerExecutionEvent::Fill(_)));
@@ -338,4 +340,25 @@ fn tagged_open(order_id: &str, tag: &str) -> String {
         serde_json::from_str(&open_frame(order_id, "open")).expect("json");
     v["ordertag"] = serde_json::json!(tag);
     v.to_string()
+}
+
+#[tokio::test]
+async fn complete_drops_delta_tracker_so_replay_reemits_same_fill_id() {
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let tag = tantra_exec_core::OrderTag::encode_uuid_full(Uuid::new_v4());
+    let mut stream = AngelOneOrderStream::new(rx);
+    for _ in 0..2 {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&fill_frame("110000001", "complete", "25")).expect("json");
+        v["ordertag"] = serde_json::json!(tag);
+        tx.send(v.to_string()).unwrap();
+    }
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        match stream.next_event().await.expect("fill") {
+            BrokerExecutionEvent::Fill(f) => ids.push(f.fill_id),
+            other => panic!("expected fill, got {other:?}"),
+        }
+    }
+    assert_eq!(ids[0], ids[1]);
 }

@@ -348,7 +348,15 @@ fn postback_to_event(
                 .unwrap_or(0);
             let filled = filled.max(0) as u64;
             let prev = fills.insert(pb.order_id.clone(), filled).unwrap_or(0);
+            if status == "COMPLETE" {
+                // Terminal: drop the delta tracker; a replayed COMPLETE
+                // re-emits the same fill id, deduped downstream.
+                fills.remove(&pb.order_id);
+            }
             if filled <= prev {
+                if status == "COMPLETE" {
+                    forget_correlation(&pb.order_id, correlation);
+                }
                 // UPDATE on modification with no new fill — nothing to report.
                 return None;
             }
@@ -368,6 +376,9 @@ fn postback_to_event(
                     timestamp,
                 }));
             };
+            if status == "COMPLETE" {
+                forget_correlation(&pb.order_id, correlation);
+            }
             Some(BrokerExecutionEvent::Fill(FillReport {
                 fill_id: format!("{}:{filled}", pb.order_id),
                 order_id: pb.order_id.clone(),
@@ -390,15 +401,32 @@ fn postback_to_event(
                 trace_context: None,
             }))
         }
-        "REJECTED" => Some(BrokerExecutionEvent::OrderRejected {
-            order_id: Some(pb.order_id.clone()),
-            reason: reason.unwrap_or_else(|| "rejected by broker".into()),
-        }),
-        "CANCELLED" => Some(BrokerExecutionEvent::OrderCancelled {
-            order_id: pb.order_id.clone(),
-            reason,
-        }),
+        "REJECTED" => {
+            fills.remove(&pb.order_id);
+            forget_correlation(&pb.order_id, correlation);
+            Some(BrokerExecutionEvent::OrderRejected {
+                order_id: Some(pb.order_id.clone()),
+                reason: reason.unwrap_or_else(|| "rejected by broker".into()),
+            })
+        }
+        "CANCELLED" | "AMO CANCELLED" => {
+            fills.remove(&pb.order_id);
+            forget_correlation(&pb.order_id, correlation);
+            Some(BrokerExecutionEvent::OrderCancelled {
+                order_id: pb.order_id.clone(),
+                reason,
+            })
+        }
         _ => None,
+    }
+}
+
+/// Remove a terminal order's correlation entry (when a store is configured).
+fn forget_correlation(order_id: &str, correlation: PostbackCorrelation<'_>) {
+    if let Some((store, account)) = correlation
+        && let Err(error) = store.remove(&CorrelationKey::new(account, order_id.to_string()))
+    {
+        tracing::warn!(%error, order_id, "postback correlation remove failed");
     }
 }
 

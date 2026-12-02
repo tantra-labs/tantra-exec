@@ -132,6 +132,15 @@ pub struct RoutedAck {
     pub ack: OrderAck,
 }
 
+/// Ownership record: owning account plus fill progress so fully filled
+/// orders can be released without waiting for a terminal event.
+#[derive(Debug, Clone)]
+struct Owned {
+    account: String,
+    target: Decimal,
+    filled: Decimal,
+}
+
 /// Resilient Smart Order Router v2: multi-broker registration, health
 /// circuit breakers, cost-optimized routing, OTR balancing, and automated
 /// transport-level failover.
@@ -139,7 +148,7 @@ pub struct ResilientRouter {
     config: SorConfig,
     registered: Mutex<Vec<Arc<BrokerRegistration>>>,
     /// Broker order ID → owning account (stateful modify/cancel/fill paths).
-    ownership: Mutex<HashMap<String, String>>,
+    ownership: Mutex<HashMap<String, Owned>>,
     /// Optional durable broker order id → client order id map.
     correlation: Option<Arc<dyn OrderCorrelationStore>>,
 }
@@ -179,11 +188,25 @@ impl ResilientRouter {
         self
     }
 
-    fn own(&self, account: &str, order_id: &str, client_order_id: Option<uuid::Uuid>) {
+    fn own(
+        &self,
+        account: &str,
+        order_id: &str,
+        client_order_id: Option<uuid::Uuid>,
+        target: Decimal,
+        filled: Decimal,
+    ) {
         self.ownership
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(order_id.to_string(), account.to_string());
+            .insert(
+                order_id.to_string(),
+                Owned {
+                    account: account.to_string(),
+                    target,
+                    filled,
+                },
+            );
         if let (Some(store), Some(id)) = (&self.correlation, client_order_id)
             && !id.is_nil()
             && let Err(error) = store.record(&CorrelationKey::new(account, order_id), id)
@@ -200,7 +223,7 @@ impl ResilientRouter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(order_id);
-        let Some(account) = owner else {
+        let Some(Owned { account, .. }) = owner else {
             return false;
         };
         if let Some(store) = &self.correlation
@@ -238,6 +261,25 @@ impl ResilientRouter {
             }
             BrokerExecutionEvent::Fill(fill) => {
                 self.record_fill_for_order(&fill.order_id);
+                let cumulative = fill
+                    .fill_id
+                    .rsplit_once(':')
+                    .and_then(|(_, suffix)| suffix.parse::<Decimal>().ok());
+                let done = {
+                    let mut ownership = self.ownership.lock().unwrap_or_else(|e| e.into_inner());
+                    ownership.get_mut(&fill.order_id).is_some_and(|owned| {
+                        // Fill ids are cumulative: prefer max() so a replayed
+                        // fill cannot double-count.
+                        owned.filled = match cumulative {
+                            Some(c) => owned.filled.max(c),
+                            None => owned.filled + fill.quantity.value(),
+                        };
+                        owned.target > Decimal::ZERO && owned.filled >= owned.target
+                    })
+                };
+                if done {
+                    self.release_order(&fill.order_id);
+                }
             }
             BrokerExecutionEvent::Unmatched(update) if update.status.is_terminal() => {
                 self.release_order(&update.order_id);
@@ -272,7 +314,13 @@ impl ResilientRouter {
                                     .and_then(DecodedOrderTag::decode)
                                     .and_then(|decoded| decoded.exact_uuid())
                             });
-                            self.own(&registration.name, &snapshot.order_id, client_id);
+                            self.own(
+                                &registration.name,
+                                &snapshot.order_id,
+                                client_id,
+                                snapshot.quantity.value(),
+                                snapshot.filled_quantity.value(),
+                            );
                             report.owned += 1;
                         }
                     }
@@ -450,7 +498,13 @@ impl ResilientRouter {
                     registration.health.record_latency(started.elapsed(), now);
                     registration.health.record_success(now);
                     registration.ledger.lock().unwrap().orders += 1;
-                    self.own(&registration.name, &ack.order_id, Some(ack.client_order_id));
+                    self.own(
+                        &registration.name,
+                        &ack.order_id,
+                        Some(ack.client_order_id),
+                        req.quantity.value(),
+                        Decimal::ZERO,
+                    );
                     return Ok(RoutedAck {
                         broker: registration.name.clone(),
                         ack,
@@ -475,6 +529,8 @@ impl ResilientRouter {
                             &registration.name,
                             &snapshot.order_id,
                             Some(client_order_id),
+                            req.quantity.value(),
+                            snapshot.filled_quantity.value(),
                         );
                         let ack = OrderAck {
                             order_id: snapshot.order_id,
@@ -573,7 +629,7 @@ impl ResilientRouter {
             .lock()
             .unwrap()
             .get(order_id)
-            .cloned()
+            .map(|owned| owned.account.clone())
             .is_some_and(|broker| self.record_fill(&broker))
     }
 
@@ -583,7 +639,7 @@ impl ResilientRouter {
             .lock()
             .unwrap()
             .get(order_id)
-            .cloned()
+            .map(|owned| owned.account.clone())
             .ok_or_else(|| {
                 BrokerError::OrderNotFound(format!(
                     "order {order_id} is not owned by any routed account"

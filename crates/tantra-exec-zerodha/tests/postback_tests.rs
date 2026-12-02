@@ -369,3 +369,31 @@ fn untagged_fill_resolves_through_correlation_store() {
         other => panic!("expected fill, got {other:?}"),
     }
 }
+
+#[test]
+fn complete_drops_delta_tracker_and_correlation_entry() {
+    use tantra_exec_core::{CorrelationKey, InMemoryOrderCorrelationStore, OrderCorrelationStore};
+    let secret = "SECRET";
+    let store = InMemoryOrderCorrelationStore::default();
+    let key = CorrelationKey::new("acct", "220303000308932");
+    store.record(&key, client_uuid()).expect("record");
+    let mut fills = HashMap::new();
+    let frame = sample_postback(
+        "COMPLETE",
+        100,
+        postback_checksum(secret, "220303000308932", "2022-03-03 09:24:25"),
+    );
+    let first = decode_postback_payload(&frame, secret, &mut fills, Some((&store, "acct")))
+        .expect("events");
+    assert!(fills.is_empty(), "terminal order must leave no tracker");
+    assert_eq!(store.resolve(&key).unwrap(), None);
+    // Replay: same fill id again (tagged postback still attributes).
+    let replay = decode_postback_payload(&frame, secret, &mut fills, Some((&store, "acct")))
+        .expect("events");
+    match (&first[0], &replay[0]) {
+        (BrokerExecutionEvent::Fill(a), BrokerExecutionEvent::Fill(b)) => {
+            assert_eq!(a.fill_id, b.fill_id)
+        }
+        other => panic!("expected fills, got {other:?}"),
+    }
+}

@@ -264,7 +264,8 @@ impl UpstoxOrderStream {
         Some(id)
     }
 
-    fn forget_order(&self, order_id: &str) {
+    fn forget_order(&mut self, order_id: &str) {
+        self.fills.remove(order_id);
         if let Some((store, account)) = &self.correlation {
             let key = CorrelationKey::new(account.clone(), order_id.to_string());
             if let Err(err) = store.remove(&key) {
@@ -317,6 +318,11 @@ impl UpstoxOrderStream {
                     .unwrap_or(0)
                     .max(0) as u64;
                 let prev = self.fills.insert(order_id.clone(), filled).unwrap_or(0);
+                if status == "COMPLETE" {
+                    // Terminal: drop the delta tracker; a replayed COMPLETE
+                    // re-emits the same fill id, deduped downstream.
+                    self.fills.remove(&order_id);
+                }
                 if filled <= prev {
                     return None;
                 }

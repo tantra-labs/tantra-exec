@@ -268,3 +268,24 @@ fn tagged_update(status: &str, filled: u64, tag: &str) -> serde_json::Value {
     v["tag"] = serde_json::Value::String(tag.to_string());
     v
 }
+
+#[tokio::test]
+async fn complete_drops_delta_tracker_so_replay_reemits_same_fill_id() {
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let tag = tantra_exec_core::OrderTag::encode_uuid_full(uuid::Uuid::new_v4());
+    let mut stream = KiteTickerOrderStream::new(rx);
+    for _ in 0..2 {
+        tx.send(frame(serde_json::json!([tagged_update(
+            "COMPLETE", 100, &tag
+        )])))
+        .unwrap();
+    }
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        match stream.next_event().await.expect("fill") {
+            BrokerExecutionEvent::Fill(f) => ids.push(f.fill_id),
+            other => panic!("expected fill, got {other:?}"),
+        }
+    }
+    assert_eq!(ids[0], ids[1]);
+}

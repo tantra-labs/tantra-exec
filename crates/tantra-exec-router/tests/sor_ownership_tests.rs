@@ -143,3 +143,37 @@ async fn route_order_records_client_id_in_store() {
         None
     );
 }
+
+fn fill_event(order_id: &str, cumulative: u64, qty: u64) -> BrokerExecutionEvent {
+    use tantra_core::{Exchange, FillReport, InstrumentId, OrderSide, Price};
+    BrokerExecutionEvent::Fill(FillReport::new(
+        format!("{order_id}:{cumulative}"),
+        order_id,
+        Uuid::new_v4(),
+        InstrumentId::try_new(Exchange::Nse, "INFY").unwrap(),
+        OrderSide::Buy,
+        Price::from_rupees("10").unwrap(),
+        Quantity::from_u64(qty),
+        "algo",
+        Utc::now(),
+        "default",
+    ))
+}
+
+#[tokio::test]
+async fn fully_filled_order_is_released_and_replays_do_not_double_count() {
+    let broker = MockBroker::healthy("a");
+    let router = ResilientRouter::new(SorConfig::default());
+    router.register("a", broker, cost()).unwrap();
+    let routed = router
+        .route_order(delivery_request(100), ProductType::CncDelivery, Utc::now())
+        .await
+        .unwrap();
+    let id = routed.ack.order_id.clone();
+    router.observe_event(&fill_event(&id, 40, 40));
+    // Replayed cumulative fill must not add 40 again.
+    router.observe_event(&fill_event(&id, 40, 40));
+    assert_eq!(router.tracked_orders(), 1);
+    router.observe_event(&fill_event(&id, 100, 60));
+    assert_eq!(router.tracked_orders(), 0);
+}

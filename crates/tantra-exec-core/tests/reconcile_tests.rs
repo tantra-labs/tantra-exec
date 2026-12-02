@@ -358,3 +358,187 @@ proptest! {
         })?;
     }
 }
+
+fn stream_fill(
+    order_id: &str,
+    client: Uuid,
+    cumulative: u64,
+    qty: u64,
+    price: &str,
+) -> BrokerExecutionEvent {
+    BrokerExecutionEvent::Fill(tantra_exec_core::FillReport::new(
+        format!("{order_id}:{cumulative}"),
+        order_id,
+        client,
+        InstrumentId::try_new(Exchange::Nse, "INFY").unwrap(),
+        OrderSide::Buy,
+        Price::from_rupees(price).unwrap(),
+        Quantity::from_u64(qty),
+        "algo",
+        Utc::now(),
+        "default",
+    ))
+}
+
+fn mk_with(
+    books: Vec<Vec<OrderSnapshot>>,
+    events: Vec<BrokerExecutionEvent>,
+    reconnected: bool,
+    store: Arc<dyn OrderCorrelationStore>,
+) -> (ReconcilingStream<FakeStream>, Arc<FakeExecutor>) {
+    let exec = FakeExecutor::new(books);
+    let inner = FakeStream {
+        events: events.into(),
+        reconnected,
+        seeds: Arc::default(),
+    };
+    (
+        ReconcilingStream::new(inner, exec.clone(), store, "zerodha:main"),
+        exec,
+    )
+}
+
+fn mem() -> Arc<dyn OrderCorrelationStore> {
+    Arc::new(InMemoryOrderCorrelationStore::default())
+}
+
+async fn drain_fill_qty(rs: &mut ReconcilingStream<FakeStream>) -> Vec<Decimal> {
+    let mut out = Vec::new();
+    while let Ok(ev) = rs.next_sourced().await {
+        if let BrokerExecutionEvent::Fill(f) = ev.event {
+            out.push(f.quantity.value());
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn stream_cancel_tombstone_prevents_refill_on_reconcile() {
+    let cid = Uuid::new_v4();
+    let (mut rs, exec) = mk_with(
+        vec![vec![]],
+        vec![
+            stream_fill("X", cid, 40, 40, "10"),
+            BrokerExecutionEvent::OrderCancelled {
+                order_id: "X".into(),
+                reason: None,
+            },
+        ],
+        false,
+        mem(),
+    );
+    assert!(matches!(
+        rs.next_sourced().await.unwrap().event,
+        BrokerExecutionEvent::Fill(_)
+    ));
+    assert!(matches!(
+        rs.next_sourced().await.unwrap().event,
+        BrokerExecutionEvent::OrderCancelled { .. }
+    ));
+    exec.push(vec![snap(
+        "X",
+        Some(cid),
+        40,
+        Some("10"),
+        OrderStatus::Cancelled,
+    )]);
+    assert_eq!(rs.reconcile().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn reconnect_after_stream_fill_emits_single_fill() {
+    let cid = Uuid::new_v4();
+    let (mut rs, _e) = mk_with(
+        vec![
+            vec![],
+            vec![snap("X", Some(cid), 100, Some("10"), OrderStatus::Filled)],
+        ],
+        vec![stream_fill("X", cid, 100, 100, "10")],
+        true,
+        mem(),
+    );
+    assert_eq!(drain_fill_qty(&mut rs).await, vec![dec(100)]);
+}
+
+#[tokio::test]
+async fn covered_stream_fill_is_dropped_and_partial_cover_trimmed() {
+    let cid = Uuid::new_v4();
+    let (mut rs, _e) = mk_with(
+        vec![vec![snap(
+            "X",
+            Some(cid),
+            60,
+            Some("10"),
+            OrderStatus::PartiallyFilled,
+        )]],
+        vec![
+            stream_fill("X", cid, 50, 50, "10"),
+            stream_fill("X", cid, 100, 60, "10"),
+        ],
+        false,
+        mem(),
+    );
+    // 60 reconciled, 50 dropped (covered), 60 trimmed to 40.
+    assert_eq!(drain_fill_qty(&mut rs).await, vec![dec(60), dec(40)]);
+}
+
+struct FailingStore;
+
+impl OrderCorrelationStore for FailingStore {
+    fn record(&self, _k: &CorrelationKey, _id: Uuid) -> Result<(), BrokerError> {
+        Err(BrokerError::Transport("store down".into()))
+    }
+    fn resolve(&self, _k: &CorrelationKey) -> Result<Option<Uuid>, BrokerError> {
+        Err(BrokerError::Transport("store down".into()))
+    }
+    fn remove(&self, _k: &CorrelationKey) -> Result<(), BrokerError> {
+        Err(BrokerError::Transport("store down".into()))
+    }
+}
+
+#[tokio::test]
+async fn store_errors_do_not_block_reconcile_fills() {
+    let cid = Uuid::new_v4();
+    let (mut rs, _e) = mk_with(
+        vec![vec![snap(
+            "X",
+            Some(cid),
+            30,
+            Some("10"),
+            OrderStatus::Filled,
+        )]],
+        vec![],
+        false,
+        Arc::new(FailingStore),
+    );
+    assert_eq!(drain_fill_qty(&mut rs).await, vec![dec(30)]);
+}
+
+#[tokio::test]
+async fn zero_price_stream_fill_makes_missed_fill_unpriced() {
+    let cid = Uuid::new_v4();
+    let (mut rs, exec) = mk_with(
+        vec![vec![]],
+        vec![stream_fill("X", cid, 40, 40, "0")],
+        false,
+        mem(),
+    );
+    assert!(matches!(
+        rs.next_sourced().await.unwrap().event,
+        BrokerExecutionEvent::Fill(_)
+    ));
+    exec.push(vec![snap(
+        "X",
+        Some(cid),
+        100,
+        Some("10"),
+        OrderStatus::Filled,
+    )]);
+    assert_eq!(rs.reconcile().await.unwrap(), 1);
+    match rs.next_sourced().await.unwrap().event {
+        BrokerExecutionEvent::Unmatched(u) => {
+            assert_eq!(u.reason, UnmatchedReason::MissingFillPrice)
+        }
+        other => panic!("expected unmatched, got {other:?}"),
+    }
+}

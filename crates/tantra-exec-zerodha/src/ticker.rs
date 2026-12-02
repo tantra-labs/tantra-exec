@@ -236,7 +236,8 @@ impl KiteTickerOrderStream {
         Some(id)
     }
 
-    fn forget_order(&self, order_id: &str) {
+    fn forget_order(&mut self, order_id: &str) {
+        self.fills.remove(order_id);
         if let Some((store, account)) = &self.correlation {
             let key = CorrelationKey::new(account.clone(), order_id.to_string());
             if let Err(err) = store.remove(&key) {
@@ -289,6 +290,11 @@ impl KiteTickerOrderStream {
                     .fills
                     .insert(update.order_id.clone(), filled)
                     .unwrap_or(0);
+                if status_upper == "COMPLETE" {
+                    // Terminal: drop the delta tracker; a replayed COMPLETE
+                    // re-emits the same fill id, deduped downstream.
+                    self.fills.remove(&update.order_id);
+                }
                 if filled <= prev {
                     return None;
                 }
