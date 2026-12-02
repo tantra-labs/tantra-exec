@@ -4,9 +4,8 @@
 
 Production order routing, smart slicing, and broker protocol adapters.
 
-## Workspace Subcrates (9 crates)
+## Workspace Subcrates (8 crates)
 
-- `tantra-exec` — Facade re-exporting member crates (until Plan `0025` Phase 6)
 - `tantra-exec-core` — Canonical `BrokerExecutor` ports, execution stream, exact wire/decimal helpers, and strict-priority token-bucket rate limiter (`wasm32`-compatible)
 - `tantra-exec-paper` — Deterministic `wasm32`-compatible paper execution simulator
 - `tantra-exec-router` — Pre-broker execution orchestration (`slicer` SEBI freeze/Iceberg/TWAP chunkers + `router` SOR with latency/fee minimization, circuit breakers, and SEBI OTR balancing)
