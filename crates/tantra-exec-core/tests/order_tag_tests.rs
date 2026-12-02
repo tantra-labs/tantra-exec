@@ -65,14 +65,15 @@ fn outcome_unknown_variant_is_non_failover_and_preserves_client_order_id() {
 #[tokio::test]
 async fn find_by_client_order_id_matches_exact_and_compact_wire_tags() {
     let mock = Arc::new(MockBrokerExecutor::accept_all());
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(1),
         InstrumentId::try_new(Exchange::Nse, "INFY").unwrap(),
         OrderSide::Buy,
         OrderType::Limit(Price::from_rupees("1500.00").unwrap()),
         Quantity::from_u64(5),
         "algo-recon",
     );
-    let cid = req.client_order_id;
+    let cid = req.client_order_id.as_uuid();
     mock.place_order(req).await.unwrap();
 
     let found = mock

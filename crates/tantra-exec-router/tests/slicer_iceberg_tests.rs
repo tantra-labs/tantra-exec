@@ -49,7 +49,7 @@ fn native_leg_count_follows_kite_contract() {
 async fn synthetic_runner_advances_leg_by_leg_on_fill_confirmation() {
     // Parent 700 @ display 250 → legs 250 + 250 + 200.
     let parent = parent_request(700);
-    let expected_correlation = parent.client_order_id;
+    let expected_correlation = parent.client_order_id.as_uuid();
     let broker = ScriptedBroker::new(vec!["L1".into(), "L2".into(), "L3".into()]);
     let stream = ScriptedStream::new(vec![
         ack_event("L1"),

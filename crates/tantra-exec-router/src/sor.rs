@@ -501,7 +501,7 @@ impl ResilientRouter {
                     self.own(
                         &registration.name,
                         &ack.order_id,
-                        Some(ack.client_order_id),
+                        Some(ack.client_order_id.as_uuid()),
                         req.quantity.value(),
                         Decimal::ZERO,
                     );
@@ -534,7 +534,7 @@ impl ResilientRouter {
                         );
                         let ack = OrderAck {
                             order_id: snapshot.order_id,
-                            client_order_id,
+                            client_order_id: client_order_id.into(),
                             exchange_order_id: snapshot.exchange_order_id,
                             status: snapshot.status,
                             timestamp: snapshot.timestamp,

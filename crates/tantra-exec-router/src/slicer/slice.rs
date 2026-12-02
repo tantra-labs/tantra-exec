@@ -63,7 +63,7 @@ impl SlicePlan {
         self.legs
             .iter()
             .map(|leg| OrderRequest {
-                client_order_id: leg.client_order_id,
+                client_order_id: leg.client_order_id.into(),
                 instrument: parent.instrument.clone(),
                 side: parent.side,
                 order_type: parent.order_type,
@@ -138,7 +138,7 @@ pub fn plan_against_limit(
         index += 1;
     }
     Ok(SlicePlan {
-        parent_client_order_id: parent.client_order_id,
+        parent_client_order_id: parent.client_order_id.as_uuid(),
         freeze_quantity: freeze,
         legs,
     })

@@ -55,7 +55,8 @@ fn payload_uses_exact_decimal_strings_never_f64_and_carries_idempotent_tag() {
 
 #[test]
 fn payload_product_taxonomy_full_mapping() {
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(1),
         InstrumentId::try_new(Exchange::Nse, "RELIANCE").unwrap(),
         OrderSide::Buy,
         OrderType::Market,
@@ -75,7 +76,8 @@ fn payload_product_taxonomy_full_mapping() {
 
 #[test]
 fn payload_market_order_has_no_price_trigger() {
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(2),
         InstrumentId::try_new(Exchange::Nse, "INFY").unwrap(),
         OrderSide::Buy,
         OrderType::Market,
@@ -89,7 +91,8 @@ fn payload_market_order_has_no_price_trigger() {
 
 #[test]
 fn payload_stop_loss_carries_exact_trigger() {
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(3),
         InstrumentId::try_new(Exchange::Nse, "HDFC").unwrap(),
         OrderSide::Sell,
         OrderType::StopLoss(Price::from_rupees("1625.85").unwrap()),
@@ -104,7 +107,8 @@ fn payload_stop_loss_carries_exact_trigger() {
 
 #[test]
 fn payload_rejects_fractional_quantity() {
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(4),
         InstrumentId::try_new(Exchange::Nse, "TCS").unwrap(),
         OrderSide::Buy,
         OrderType::Market,
@@ -119,7 +123,8 @@ fn payload_rejects_fractional_quantity() {
 fn legacy_f64_fields_are_gone() {
     // The struct can no longer contain f64 fields — compile-time guarantee via
     // struct definition, but double-check serde never writes exponent syntax.
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(5),
         InstrumentId::try_new(Exchange::Bse, "SENSEX").unwrap(),
         OrderSide::Buy,
         OrderType::Limit(Price::from_rupees("79999.95").unwrap()),

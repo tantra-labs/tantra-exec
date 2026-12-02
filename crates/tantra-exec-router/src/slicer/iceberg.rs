@@ -138,7 +138,7 @@ pub async fn run_synthetic_iceberg(
     let legs = display_legs(&parent.quantity, &display)?;
     for leg_quantity in legs {
         let child = OrderRequest {
-            client_order_id: Uuid::new_v4(),
+            client_order_id: Uuid::new_v4().into(),
             instrument: parent.instrument.clone(),
             side: parent.side,
             order_type: parent.order_type,
@@ -147,7 +147,7 @@ pub async fn run_synthetic_iceberg(
             algo_id: parent.algo_id.clone(),
             tag: parent.tag.clone(),
             client_id: parent.client_id.clone(),
-            correlation_id: Some(parent.client_order_id),
+            correlation_id: Some(parent.client_order_id.as_uuid()),
             trace_context: parent.trace_context,
         };
         let ack = executor.place_order(child).await?;

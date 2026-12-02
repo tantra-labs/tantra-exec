@@ -521,7 +521,7 @@ impl BrokerExecutor for AngelOneExecutor {
                 reqwest::Method::POST,
                 PLACE_ORDER_PATH,
                 Some(payload),
-                Some(req.client_order_id),
+                Some(req.client_order_id.as_uuid()),
             )
             .await?;
         let order_id = data

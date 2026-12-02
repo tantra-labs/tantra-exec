@@ -32,7 +32,8 @@ fn d(s: &str) -> Money {
 }
 
 fn order(sym: &str, side: OrderSide, ot: OrderType) -> OrderRequest {
-    OrderRequest::new(
+    OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(1),
         InstrumentId::try_new(Exchange::Nfo, sym).unwrap(),
         side,
         ot,

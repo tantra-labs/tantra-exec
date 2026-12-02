@@ -21,7 +21,8 @@ use tantra_exec_core::{
 use tantra_risk::RiskEngine;
 
 fn limit_req(symbol: &str, qty: u64, price: &str) -> OrderRequest {
-    OrderRequest::new(
+    OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(1),
         InstrumentId::try_new(Exchange::Nse, symbol).unwrap(),
         OrderSide::Buy,
         OrderType::Limit(Price::from_rupees(price).unwrap()),

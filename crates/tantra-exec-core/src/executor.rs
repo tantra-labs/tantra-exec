@@ -656,7 +656,7 @@ impl BrokerExecutor for MockBrokerExecutor {
             book.push(OrderSnapshot {
                 average_price: None,
                 order_id: order_id.clone(),
-                client_order_id: Some(req.client_order_id),
+                client_order_id: Some(req.client_order_id.as_uuid()),
                 exchange_order_id: Some(format!("EX-{order_id}")),
                 tag: Some(OrderTag::from_request(req).wire_tag_full()),
                 instrument: req.instrument.clone(),

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use tantra_core::uuid::Uuid;
-use tantra_core::{FillReport, Money, OrderStatus, Price, Quantity};
+use tantra_core::{AlgoId, FillReport, Money, OrderStatus, Price, Quantity};
 
 use crate::correlation::{CorrelationKey, OrderCorrelationStore};
 use crate::error::BrokerError;
@@ -230,12 +230,12 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
                             let fill = FillReport {
                                 fill_id: format!("{}:{}", snap.order_id, new_filled.normalize()),
                                 order_id: snap.order_id.clone(),
-                                client_order_id,
+                                client_order_id: client_order_id.into(),
                                 instrument: snap.instrument.clone(),
                                 side: snap.side,
                                 price,
                                 quantity,
-                                algo_id: String::new(),
+                                algo_id: AlgoId::new(""),
                                 timestamp: snap.timestamp,
                                 correlation_id: None,
                                 client_id: None,
@@ -323,7 +323,7 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
                 }
                 if !fill.client_order_id.is_nil() {
                     let key = CorrelationKey::new(self.account.clone(), fill.order_id.clone());
-                    if let Err(err) = self.store.record(&key, fill.client_order_id) {
+                    if let Err(err) = self.store.record(&key, fill.client_order_id.as_uuid()) {
                         tracing::warn!(%err, order_id = %key.broker_order_id, "order correlation store write failed");
                     }
                 }
@@ -333,7 +333,7 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
                 k.status = ack.status;
                 if !ack.client_order_id.is_nil() {
                     let key = CorrelationKey::new(self.account.clone(), ack.order_id.clone());
-                    if let Err(err) = self.store.record(&key, ack.client_order_id) {
+                    if let Err(err) = self.store.record(&key, ack.client_order_id.as_uuid()) {
                         tracing::warn!(%err, order_id = %key.broker_order_id, "order correlation store write failed");
                     }
                 }

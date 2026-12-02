@@ -539,7 +539,7 @@ impl BrokerExecutor for UpstoxExecutor {
                     BrokerError::InvalidRequest(format!("order payload serialize: {e}"))
                 })?),
                 req.trace_context.as_ref(),
-                Some(req.client_order_id),
+                Some(req.client_order_id.as_uuid()),
             )
             .await?;
         let data: OrderIdData = Self::upstox_data(body)?;

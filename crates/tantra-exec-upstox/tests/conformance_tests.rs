@@ -54,7 +54,8 @@ async fn conformance_order_placement_200_ok() {
     let executor = UpstoxExecutor::with_base_url("test-api-key", "test-access-token", base_url);
 
     let tc = TraceContext::new([3u8; 16], [4u8; 8], TraceContext::SAMPLED);
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(1),
         InstrumentId::try_new(Exchange::Nse, "INFY").unwrap(),
         OrderSide::Buy,
         OrderType::Limit(Price::from_rupees("1450.50").unwrap()),
@@ -88,7 +89,8 @@ async fn conformance_validation_refusal_400() {
     let base_url = spawn_mock(app).await;
     let executor = UpstoxExecutor::with_base_url("test-key", "test-token", base_url);
 
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(2),
         InstrumentId::try_new(Exchange::Nse, "INFY").unwrap(),
         OrderSide::Buy,
         OrderType::Limit(Price::from_rupees("1450.50").unwrap()),
@@ -119,7 +121,8 @@ async fn conformance_rate_limit_429() {
     let base_url = spawn_mock(app).await;
     let executor = UpstoxExecutor::with_base_url("test-key", "test-token", base_url);
 
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(3),
         InstrumentId::try_new(Exchange::Nse, "INFY").unwrap(),
         OrderSide::Buy,
         OrderType::Market,
@@ -150,7 +153,8 @@ async fn conformance_server_downtime_503() {
     let base_url = spawn_mock(app).await;
     let executor = UpstoxExecutor::with_base_url("test-key", "test-token", base_url);
 
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(4),
         InstrumentId::try_new(Exchange::Nse, "INFY").unwrap(),
         OrderSide::Buy,
         OrderType::Market,

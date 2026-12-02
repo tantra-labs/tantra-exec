@@ -20,7 +20,7 @@ fn inst() -> InstrumentId {
 
 fn order(side: OrderSide, order_type: OrderType) -> OrderRequest {
     OrderRequest {
-        client_order_id: Uuid::new_v4(),
+        client_order_id: Uuid::new_v4().into(),
         instrument: inst(),
         side,
         order_type,

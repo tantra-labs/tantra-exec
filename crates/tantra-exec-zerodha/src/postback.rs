@@ -382,7 +382,7 @@ fn postback_to_event(
             Some(BrokerExecutionEvent::Fill(FillReport {
                 fill_id: format!("{}:{filled}", pb.order_id),
                 order_id: pb.order_id.clone(),
-                client_order_id,
+                client_order_id: client_order_id.into(),
                 instrument: InstrumentId::try_new(
                     exchange_of(pb.exchange.as_deref()),
                     pb.tradingsymbol.clone().unwrap_or_default(),
@@ -391,7 +391,7 @@ fn postback_to_event(
                 side: side_of(pb.transaction_type.as_deref()),
                 price: position_price(pb.average_price.as_ref(), pb.price.as_ref()),
                 quantity: Quantity::from_u64(delta),
-                algo_id: pb.tag.clone().unwrap_or_default(),
+                algo_id: pb.tag.clone().unwrap_or_default().into(),
                 timestamp,
                 correlation_id: None,
                 client_id: None,

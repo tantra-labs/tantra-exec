@@ -162,7 +162,7 @@ impl TwapPlan {
             });
         }
         Ok(TwapPlan {
-            parent_client_order_id: parent.client_order_id,
+            parent_client_order_id: parent.client_order_id.as_uuid(),
             legs,
         })
     }
@@ -170,7 +170,7 @@ impl TwapPlan {
     /// Materialize one submission-ready child for `leg` from the parent.
     pub fn child_request(&self, parent: &OrderRequest, leg: &TwapLeg) -> OrderRequest {
         OrderRequest {
-            client_order_id: Uuid::new_v4(),
+            client_order_id: Uuid::new_v4().into(),
             instrument: parent.instrument.clone(),
             side: parent.side,
             order_type: parent.order_type,

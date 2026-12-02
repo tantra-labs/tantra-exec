@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 fn leg(side: OrderSide, strike: &str) -> OrderRequest {
     OrderRequest {
-        client_order_id: Uuid::new_v4(),
+        client_order_id: Uuid::new_v4().into(),
         instrument: InstrumentId::try_new(Exchange::Nfo, format!("NIFTY26DEC{strike}CE")).unwrap(),
         side,
         order_type: OrderType::Market,

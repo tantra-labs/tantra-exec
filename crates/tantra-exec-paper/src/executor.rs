@@ -186,7 +186,7 @@ impl BrokerExecutor for PaperExchangeExecutor {
             .unwrap_or(OrderStatus::New);
         Ok(OrderAck {
             order_id: order_id.to_string(),
-            client_order_id,
+            client_order_id: client_order_id.into(),
             exchange_order_id: Some(format!("EX-{order_id}")),
             status,
             timestamp: now,

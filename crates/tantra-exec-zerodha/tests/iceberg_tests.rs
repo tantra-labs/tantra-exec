@@ -27,7 +27,8 @@ async fn spawn_mock(app: Router) -> String {
 }
 
 fn nifty_parent() -> OrderRequest {
-    OrderRequest::new(
+    OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(1),
         InstrumentId::try_new(Exchange::Nse, "NIFTY").unwrap(),
         OrderSide::Buy,
         OrderType::Limit(Price::from_rupees("24850.05").unwrap()),

@@ -12,7 +12,8 @@ use tantra_exec_core::BrokerError;
 use tantra_exec_router::slicer::plan_against_limit;
 
 fn make_req(qty: u64) -> OrderRequest {
-    OrderRequest::new(
+    OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(1),
         InstrumentId::try_new(Exchange::Nse, "NIFTY").unwrap(),
         OrderSide::Buy,
         OrderType::Limit(Price::from_rupees("22000.00").unwrap()),
@@ -173,7 +174,7 @@ fn test_mutation_kill_audit_identity_linkage() {
             assert_ne!(child.client_order_id, child_reqs[idx - 1].client_order_id);
         }
         // Correlation ID must point to parent
-        assert_eq!(child.correlation_id, Some(parent.client_order_id));
+        assert_eq!(child.correlation_id, Some(parent.client_order_id.as_uuid()));
         // Common parent parameters preserved
         assert_eq!(child.instrument, parent.instrument);
         assert_eq!(child.side, parent.side);

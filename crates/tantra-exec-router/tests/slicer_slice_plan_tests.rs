@@ -107,7 +107,7 @@ async fn orchestrator_places_children_with_synchronized_ids() {
         assert_ne!(child.client_order_id, parent.client_order_id);
         assert_eq!(
             child.correlation_id,
-            Some(parent.client_order_id),
+            Some(parent.client_order_id.as_uuid()),
             "child {index}"
         );
         // Every parent leg is inherited verbatim.

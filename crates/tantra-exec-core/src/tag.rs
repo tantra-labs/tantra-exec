@@ -59,8 +59,8 @@ impl OrderTag {
     /// Construct an [`OrderTag`] from a canonical [`OrderRequest`].
     pub fn from_request(req: &OrderRequest) -> Self {
         Self {
-            client_order_id: req.client_order_id,
-            algo_id: req.algo_id.clone(),
+            client_order_id: req.client_order_id.as_uuid(),
+            algo_id: req.algo_id.to_string(),
         }
     }
 

@@ -60,7 +60,8 @@ fn sample_order() -> OrderRequest {
     let instrument = InstrumentId::try_new(Exchange::Nse, "RELIANCE")
         .unwrap()
         .with_token("2885".to_string());
-    OrderRequest::new(
+    OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(1),
         instrument,
         OrderSide::Buy,
         OrderType::Limit(Price::from_rupees("1450.50").unwrap()),
@@ -213,7 +214,7 @@ async fn place_order_drop_connection_returns_outcome_unknown() {
     });
 
     let req = sample_order();
-    let cid = req.client_order_id;
+    let cid = req.client_order_id.as_uuid();
     let err = executor(&format!("http://{addr}"))
         .place_order(req)
         .await
@@ -237,7 +238,7 @@ async fn place_order_timeout_returns_outcome_unknown() {
     );
     let base_url = serve(app).await;
     let req = sample_order();
-    let cid = req.client_order_id;
+    let cid = req.client_order_id.as_uuid();
     let err = executor(&base_url)
         .with_timeout(Duration::from_millis(40))
         .place_order(req)
@@ -270,7 +271,7 @@ async fn place_order_connect_refused_returns_transport() {
 #[tokio::test]
 async fn find_by_client_order_id_reconciles_via_ordertag() {
     let req = sample_order();
-    let cid = req.client_order_id;
+    let cid = req.client_order_id.as_uuid();
     let wire_tag = OrderTag::from_request(&req).wire_tag_20();
 
     let app = Router::new().route(

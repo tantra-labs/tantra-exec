@@ -133,7 +133,7 @@ async fn route_order_records_client_id_in_store() {
         store
             .resolve(&CorrelationKey::new("a", routed.ack.order_id.clone()))
             .unwrap(),
-        Some(routed.ack.client_order_id)
+        Some(routed.ack.client_order_id.as_uuid())
     );
     router.release_order(&routed.ack.order_id);
     assert_eq!(

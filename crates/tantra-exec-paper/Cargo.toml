@@ -33,6 +33,7 @@ async-trait.workspace = true
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
 getrandom-02 = { package = "getrandom", version = "0.2", features = ["js"] }
+uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
 # Runtime only for the async executor tests; the crate's own lib is

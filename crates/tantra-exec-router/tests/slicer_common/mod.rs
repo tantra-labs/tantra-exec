@@ -134,7 +134,8 @@ impl ExecutionStream for ScriptedStream {
 
 /// Canonical parent request for slicing scenarios (N shares @ 100.00).
 pub fn parent_request(qty: u64) -> OrderRequest {
-    OrderRequest::new(
+    OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(1),
         InstrumentId::try_new(Exchange::Nse, "RELIANCE").unwrap(),
         OrderSide::Buy,
         OrderType::Limit(Price::from_rupees("100.00").unwrap()),
@@ -148,7 +149,7 @@ pub fn fill_event(order_id: &str, quantity: u64) -> BrokerExecutionEvent {
     BrokerExecutionEvent::Fill(FillReport {
         fill_id: format!("{order_id}:F"),
         order_id: order_id.to_string(),
-        client_order_id: uuid::Uuid::nil(),
+        client_order_id: uuid::Uuid::nil().into(),
         instrument: InstrumentId::try_new(Exchange::Nse, "RELIANCE").unwrap(),
         side: OrderSide::Buy,
         price: Price::from_rupees("100.00").unwrap(),
@@ -168,7 +169,7 @@ pub fn fill_event(order_id: &str, quantity: u64) -> BrokerExecutionEvent {
 pub fn ack_event(order_id: &str) -> BrokerExecutionEvent {
     BrokerExecutionEvent::OrderAck(tantra_core::OrderAck {
         order_id: order_id.to_string(),
-        client_order_id: Uuid::nil(),
+        client_order_id: Uuid::nil().into(),
         exchange_order_id: None,
         status: tantra_core::OrderStatus::New,
         timestamp: Utc::now(),

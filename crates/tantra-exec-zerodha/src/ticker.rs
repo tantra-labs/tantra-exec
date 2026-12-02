@@ -269,7 +269,7 @@ impl KiteTickerOrderStream {
             };
             return Some(BrokerExecutionEvent::OrderAck(OrderAck {
                 order_id: update.order_id.clone(),
-                client_order_id,
+                client_order_id: client_order_id.into(),
                 exchange_order_id: update.exchange_order_id.clone(),
                 status: st,
                 timestamp: ticker_timestamp(&update),
@@ -321,12 +321,12 @@ impl KiteTickerOrderStream {
                 Some(BrokerExecutionEvent::Fill(FillReport {
                     fill_id: format!("{}:{filled}", update.order_id),
                     order_id: update.order_id.clone(),
-                    client_order_id,
+                    client_order_id: client_order_id.into(),
                     instrument: ticker_instrument(&update)?,
                     side: ticker_side(&update),
                     price: ticker_price_of(&update),
                     quantity: Quantity::from_u64(filled - prev),
-                    algo_id: update.tag.clone().unwrap_or_default(),
+                    algo_id: update.tag.clone().unwrap_or_default().into(),
                     timestamp: ticker_timestamp(&update),
                     correlation_id: None,
                     client_id: None,

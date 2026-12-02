@@ -301,7 +301,7 @@ impl UpstoxOrderStream {
                 };
                 Some(BrokerExecutionEvent::OrderAck(OrderAck {
                     order_id,
-                    client_order_id,
+                    client_order_id: client_order_id.into(),
                     exchange_order_id: None,
                     status: crate::mapping::order_status(&status),
                     timestamp: feed_timestamp(&update),
@@ -348,12 +348,12 @@ impl UpstoxOrderStream {
                 Some(BrokerExecutionEvent::Fill(FillReport {
                     fill_id: format!("{order_id}:{filled}"),
                     order_id,
-                    client_order_id,
+                    client_order_id: client_order_id.into(),
                     instrument: feed_instrument(&update)?,
                     side: feed_side(&update),
                     price: feed_fill_price(&update),
                     quantity: Quantity::from_u64(filled - prev),
-                    algo_id: update.tag.clone().unwrap_or_default(),
+                    algo_id: update.tag.clone().unwrap_or_default().into(),
                     timestamp: feed_timestamp(&update),
                     correlation_id: None,
                     client_id: None,

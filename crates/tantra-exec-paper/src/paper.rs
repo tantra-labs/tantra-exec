@@ -247,7 +247,7 @@ impl PaperExchange {
                 id.clone(),
                 WorkingOrder {
                     broker_order_id: id.clone(),
-                    client_order_id: order.client_order_id,
+                    client_order_id: order.client_order_id.as_uuid(),
                     instrument,
                     side: order.side,
                     order_type: order.order_type,
@@ -300,7 +300,7 @@ impl PaperExchange {
 
         let mut working = WorkingOrder {
             broker_order_id: id.clone(),
-            client_order_id: order.client_order_id,
+            client_order_id: order.client_order_id.as_uuid(),
             instrument: instrument.clone(),
             side: order.side,
             order_type: order.order_type,
@@ -975,12 +975,12 @@ impl PaperExchange {
         let fill = FillReport {
             fill_id: format!("F{fill_seq:06}"),
             order_id: order_id.to_string(),
-            client_order_id: snapshot.2,
+            client_order_id: snapshot.2.into(),
             instrument: snapshot.0,
             side: snapshot.1,
             price,
             quantity: take,
-            algo_id: "paper".to_string(),
+            algo_id: "paper".into(),
             timestamp: now,
             correlation_id: Some(snapshot.2),
             client_id: None,

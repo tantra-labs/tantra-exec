@@ -18,7 +18,8 @@ fn request(order_type: OrderType) -> OrderRequest {
     let instrument = InstrumentId::try_new(Exchange::Nse, "RELIANCE")
         .unwrap()
         .with_token("2885".to_string());
-    OrderRequest::new(
+    OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(1),
         instrument,
         OrderSide::Buy,
         order_type,
@@ -110,14 +111,15 @@ fn sell_side_and_ioc_duration() {
 #[test]
 fn symboltoken_falls_back_to_symbol_and_always_tags_client_order_id() {
     let instrument = InstrumentId::try_new(Exchange::Nfo, "NIFTY24DEC24000CE").unwrap();
-    let order = OrderRequest::new(
+    let order = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(2),
         instrument,
         OrderSide::Buy,
         OrderType::Market,
         Quantity::from_u64(50),
         String::new(),
     );
-    let cid = order.client_order_id;
+    let cid = order.client_order_id.as_uuid();
     let payload = build_order_payload(&order, ProductType::CncDelivery).unwrap();
     assert_eq!(payload["symboltoken"], "NIFTY24DEC24000CE");
     // Empty algo_id still carries client_order_id tag for idempotent reconciliation.

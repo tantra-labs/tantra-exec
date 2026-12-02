@@ -22,7 +22,8 @@ async fn smart_order_router_flow() {
 
     let now = Utc::now();
     let inst = InstrumentId::try_new(Exchange::Nse, "INFY").unwrap();
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(1),
         inst.clone(),
         OrderSide::Buy,
         OrderType::Limit(Price::from_rupees("1500.00").unwrap()),
@@ -51,7 +52,8 @@ async fn unregistered_algo_is_refused_before_dispatch() {
     let mock = Arc::new(MockBrokerExecutor::new(false));
     router.register_broker(mock, true);
 
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(2),
         InstrumentId::try_new(Exchange::Nse, "TATAMOTORS").unwrap(),
         OrderSide::Buy,
         OrderType::Market,

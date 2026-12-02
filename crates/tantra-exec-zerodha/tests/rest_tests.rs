@@ -55,7 +55,8 @@ async fn place_order_posts_exact_form_and_maps_ack() {
     let executor = ZerodhaExecutor::with_base_url("key-1", "tok-1", &base)
         .with_product(ProductType::MisIntraday);
 
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(1),
         InstrumentId::try_new(Exchange::Nse, "RELIANCE").unwrap(),
         OrderSide::Buy,
         OrderType::Limit(Price::from_rupees("2500.5").unwrap()),
@@ -91,14 +92,15 @@ async fn place_order_drop_connection_returns_outcome_unknown() {
     });
 
     let executor = ZerodhaExecutor::with_base_url("k", "t", format!("http://{addr}"));
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(2),
         InstrumentId::try_new(Exchange::Nse, "RELIANCE").unwrap(),
         OrderSide::Buy,
         OrderType::Market,
         Quantity::from_u64(5),
         "algo-drop",
     );
-    let cid = req.client_order_id;
+    let cid = req.client_order_id.as_uuid();
     let err = executor.place_order(req).await.unwrap_err();
     match err {
         BrokerError::OutcomeUnknown {
@@ -120,14 +122,15 @@ async fn place_order_timeout_returns_outcome_unknown() {
     let base = spawn_mock(app).await;
     let executor =
         ZerodhaExecutor::with_base_url("k", "t", base).with_timeout(Duration::from_millis(40));
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(3),
         InstrumentId::try_new(Exchange::Nse, "TCS").unwrap(),
         OrderSide::Sell,
         OrderType::Market,
         Quantity::from_u64(1),
         "algo-to",
     );
-    let cid = req.client_order_id;
+    let cid = req.client_order_id.as_uuid();
     let err = executor.place_order(req).await.unwrap_err();
     match err {
         BrokerError::OutcomeUnknown {
@@ -145,7 +148,8 @@ async fn place_order_connect_refused_returns_transport() {
     drop(listener);
 
     let executor = ZerodhaExecutor::with_base_url("k", "t", format!("http://{addr}"));
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(4),
         InstrumentId::try_new(Exchange::Nse, "TCS").unwrap(),
         OrderSide::Buy,
         OrderType::Market,
@@ -161,14 +165,15 @@ async fn place_order_connect_refused_returns_transport() {
 
 #[tokio::test]
 async fn find_by_client_order_id_reconciles_via_kite_wire_tag() {
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(5),
         InstrumentId::try_new(Exchange::Nse, "SBIN").unwrap(),
         OrderSide::Buy,
         OrderType::Limit(Price::from_rupees("470.25").unwrap()),
         Quantity::from_u64(2),
         "algo-recon",
     );
-    let cid = req.client_order_id;
+    let cid = req.client_order_id.as_uuid();
     let wire_tag = OrderTag::from_request(&req).wire_tag_20();
 
     let app = Router::new().route(

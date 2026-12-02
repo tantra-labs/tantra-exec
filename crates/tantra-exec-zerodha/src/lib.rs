@@ -393,7 +393,7 @@ impl BrokerExecutor for ZerodhaExecutor {
                 "/orders/regular",
                 KiteBody::Form(form),
                 req.trace_context.as_ref(),
-                Some(req.client_order_id),
+                Some(req.client_order_id.as_uuid()),
             )
             .await?;
         let data: PlaceOrderData = Self::kite_data(value)?;
@@ -651,7 +651,7 @@ impl IcebergOrderExecutor for ZerodhaExecutor {
                 "/orders/iceberg",
                 KiteBody::Form(form),
                 parent.trace_context.as_ref(),
-                Some(parent.client_order_id),
+                Some(parent.client_order_id.as_uuid()),
             )
             .await?;
         let data: PlaceOrderData = Self::kite_data(value)?;

@@ -42,7 +42,8 @@ fn payload_construction_is_exact_decimal_and_carries_idempotent_tag() {
 
 #[test]
 fn payload_products_map_all_taxonomy_variants() {
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(1),
         InstrumentId::try_new(Exchange::Nse, "TCS").unwrap(),
         OrderSide::Sell,
         OrderType::Market,
@@ -63,7 +64,8 @@ fn payload_products_map_all_taxonomy_variants() {
 #[test]
 fn payload_rejects_fractional_and_misaligned_values() {
     // Fractional quantity
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(2),
         InstrumentId::try_new(Exchange::Nse, "TCS").unwrap(),
         OrderSide::Buy,
         OrderType::Market,
@@ -74,7 +76,8 @@ fn payload_rejects_fractional_and_misaligned_values() {
     assert!(matches!(err, BrokerError::InvalidRequest(_)));
 
     // Tick-misaligned limit price must be refused, never rounded silently.
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(3),
         InstrumentId::try_new(Exchange::Nse, "TCS").unwrap(),
         OrderSide::Buy,
         OrderType::Limit(Price::from_rupees("2500.517").unwrap()),
@@ -87,7 +90,8 @@ fn payload_rejects_fractional_and_misaligned_values() {
 
 #[test]
 fn stop_limit_payload_carries_both_prices() {
-    let req = OrderRequest::new(
+    let req = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(4),
         InstrumentId::try_new(Exchange::Nse, "INFY").unwrap(),
         OrderSide::Sell,
         OrderType::StopLimit {

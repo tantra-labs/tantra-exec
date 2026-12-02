@@ -123,7 +123,7 @@ impl BrokerExecutor for MockBroker {
             Script::Timeout => return Err(BrokerError::Timeout),
             Script::OutcomeUnknown => {
                 return Err(BrokerError::OutcomeUnknown {
-                    client_order_id: req.client_order_id,
+                    client_order_id: req.client_order_id.as_uuid(),
                     message: "connection dropped after POST".into(),
                 });
             }
@@ -135,7 +135,7 @@ impl BrokerExecutor for MockBroker {
                 self.book.lock().unwrap().push(OrderSnapshot {
                     average_price: None,
                     order_id,
-                    client_order_id: Some(req.client_order_id),
+                    client_order_id: Some(req.client_order_id.as_uuid()),
                     exchange_order_id: None,
                     tag: None,
                     instrument: req.instrument.clone(),
@@ -150,7 +150,7 @@ impl BrokerExecutor for MockBroker {
                     timestamp: Utc::now(),
                 });
                 return Err(BrokerError::OutcomeUnknown {
-                    client_order_id: req.client_order_id,
+                    client_order_id: req.client_order_id.as_uuid(),
                     message: "response dropped after exchange accept".into(),
                 });
             }
@@ -189,7 +189,7 @@ impl BrokerExecutor for MockBroker {
         *seq += 1;
         Ok(OrderAck {
             order_id: format!("MOD-{}-{}", self.name, *seq),
-            client_order_id: Uuid::nil(),
+            client_order_id: Uuid::nil().into(),
             exchange_order_id: None,
             status: OrderStatus::New,
             timestamp: Utc::now(),
@@ -222,7 +222,8 @@ impl BrokerExecutor for MockBroker {
 
 /// Canonical delivery (CNC) notional-aware parent: 100 shares @ 500.00.
 pub fn delivery_request(qty: u64) -> OrderRequest {
-    OrderRequest::new(
+    OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(1),
         tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "TATASTEEL").unwrap(),
         OrderSide::Buy,
         tantra_core::OrderType::Limit(Price::from_rupees("500.00").unwrap()),
