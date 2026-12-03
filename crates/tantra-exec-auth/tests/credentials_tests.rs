@@ -66,12 +66,12 @@ fn broker_names_parse_canonically() {
 #[tokio::test]
 async fn env_store_loads_full_credential_set() {
     let _g = env_lock().lock().await;
-    set_var("HONBA_ZERODHA_API_KEY", "kite-key-771");
-    set_var("HONBA_ZERODHA_API_SECRET", "kite-secret-771");
-    set_var("HONBA_ZERODHA_USER_ID", "ZQ5551");
-    set_var("HONBA_ZERODHA_PASSWORD", "pw");
-    set_var("HONBA_ZERODHA_TOTP_SEED", "GEZDGNBVGY3TQOJQ");
-    set_var("HONBA_ZERODHA_TPIN", "070164");
+    set_var("TANTRA_ZERODHA_API_KEY", "kite-key-771");
+    set_var("TANTRA_ZERODHA_API_SECRET", "kite-secret-771");
+    set_var("TANTRA_ZERODHA_USER_ID", "ZQ5551");
+    set_var("TANTRA_ZERODHA_PASSWORD", "pw");
+    set_var("TANTRA_ZERODHA_TOTP_SEED", "GEZDGNBVGY3TQOJQ");
+    set_var("TANTRA_ZERODHA_TPIN", "070164");
 
     let creds = EnvCredentialStore
         .load(BrokerName::Zerodha)
@@ -83,18 +83,97 @@ async fn env_store_loads_full_credential_set() {
     assert_eq!(creds.totp_seed.expose_secret(), "GEZDGNBVGY3TQOJQ");
     assert_eq!(creds.tpin.expose_secret(), "070164");
 
+    for f in [
+        "API_KEY",
+        "API_SECRET",
+        "USER_ID",
+        "PASSWORD",
+        "TOTP_SEED",
+        "TPIN",
+    ] {
+        remove_var(&format!("TANTRA_ZERODHA_{f}"));
+    }
+}
+
+#[tokio::test]
+async fn env_store_accepts_legacy_honba_alias() {
+    let _g = env_lock().lock().await;
+    set_var("HONBA_UPSTOX_API_KEY", "legacy-key");
+    set_var("HONBA_UPSTOX_USER_ID", "U1");
+    let creds = EnvCredentialStore
+        .load(BrokerName::Upstox)
+        .await
+        .unwrap()
+        .expect("legacy configured");
+    assert_eq!(creds.api_key, "legacy-key");
+    assert_eq!(creds.user_id, "U1");
+    remove_var("HONBA_UPSTOX_API_KEY");
+    remove_var("HONBA_UPSTOX_USER_ID");
+}
+
+#[tokio::test]
+async fn env_store_tantra_wins_over_honba() {
+    let _g = env_lock().lock().await;
+    set_var("HONBA_ZERODHA_API_KEY", "old");
+    set_var("TANTRA_ZERODHA_API_KEY", "new");
+    let creds = EnvCredentialStore
+        .load(BrokerName::Zerodha)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(creds.api_key, "new");
     remove_var("HONBA_ZERODHA_API_KEY");
-    remove_var("HONBA_ZERODHA_API_SECRET");
-    remove_var("HONBA_ZERODHA_USER_ID");
-    remove_var("HONBA_ZERODHA_PASSWORD");
-    remove_var("HONBA_ZERODHA_TOTP_SEED");
-    remove_var("HONBA_ZERODHA_TPIN");
+    remove_var("TANTRA_ZERODHA_API_KEY");
+}
+
+#[tokio::test]
+async fn env_store_file_var_wins_over_plain_var() {
+    let _g = env_lock().lock().await;
+    let dir = std::env::temp_dir().join(format!("tantra-exec-auth-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("secret");
+    std::fs::write(&file, "from-file\n").unwrap();
+    set_var("TANTRA_ZERODHA_API_KEY", "k");
+    set_var("TANTRA_ZERODHA_API_SECRET", "from-env");
+    set_var("TANTRA_ZERODHA_API_SECRET_FILE", file.to_str().unwrap());
+    let creds = EnvCredentialStore
+        .load(BrokerName::Zerodha)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(creds.api_secret.expose_secret(), "from-file");
+    remove_var("TANTRA_ZERODHA_API_KEY");
+    remove_var("TANTRA_ZERODHA_API_SECRET");
+    remove_var("TANTRA_ZERODHA_API_SECRET_FILE");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn env_store_unreadable_file_var_is_config_error() {
+    let _g = env_lock().lock().await;
+    set_var("TANTRA_ZERODHA_API_KEY", "super-secret-key-value");
+    set_var(
+        "TANTRA_ZERODHA_API_SECRET_FILE",
+        "/nonexistent/tantra/secret",
+    );
+    let err = EnvCredentialStore
+        .load(BrokerName::Zerodha)
+        .await
+        .unwrap_err();
+    let AuthError::Config(msg) = &err else {
+        panic!("expected Config, got {err:?}");
+    };
+    assert!(msg.contains("TANTRA_ZERODHA_API_SECRET_FILE"));
+    assert!(!msg.contains("super-secret-key-value"));
+    remove_var("TANTRA_ZERODHA_API_KEY");
+    remove_var("TANTRA_ZERODHA_API_SECRET_FILE");
 }
 
 #[tokio::test]
 async fn env_store_returns_none_when_unset() {
     let _g = env_lock().lock().await;
     remove_var("HONBA_UPSTOX_API_KEY");
+    remove_var("TANTRA_UPSTOX_API_KEY");
     assert!(
         EnvCredentialStore
             .load(BrokerName::Upstox)
@@ -107,7 +186,7 @@ async fn env_store_returns_none_when_unset() {
 #[tokio::test]
 async fn env_store_ignore_blank_values() {
     let _g = env_lock().lock().await;
-    set_var("HONBA_ANGELONE_API_KEY", "   ");
+    set_var("TANTRA_ANGELONE_API_KEY", "   ");
     assert!(
         EnvCredentialStore
             .load(BrokerName::AngelOne)
@@ -115,7 +194,7 @@ async fn env_store_ignore_blank_values() {
             .unwrap()
             .is_none()
     );
-    remove_var("HONBA_ANGELONE_API_KEY");
+    remove_var("TANTRA_ANGELONE_API_KEY");
 }
 
 #[tokio::test]
@@ -124,7 +203,7 @@ async fn env_store_is_read_only() {
         .save(&sample_creds("zerodha"))
         .await
         .unwrap_err();
-    assert!(matches!(err, AuthError::Config(_)));
+    assert!(matches!(&err, AuthError::Config(m) if m.contains("TANTRA_")));
     let err = EnvCredentialStore
         .delete(BrokerName::Zerodha)
         .await

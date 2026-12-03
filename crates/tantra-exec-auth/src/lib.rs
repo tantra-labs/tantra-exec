@@ -8,7 +8,8 @@
 //! # Module map
 //! - [`totp`] — RFC 6238 TOTP over Base32 seeds (SHA-1 / SHA-256)
 //! - [`crypto`] — hand-rolled SHA-1/SHA-256/HMAC/Base32/Base64/hex
-//! - [`credentials`] — [`BrokerCredentials`] + env/memory/keyring stores
+//! - [`credentials`] — [`BrokerCredentials`] + env/file/memory/keyring stores
+//! - [`session_store`] — [`SessionStore`] port (memory + encrypted file)
 //! - [`login`] — headless login flows (Zerodha, Upstox, Angel One)
 //! - [`tokens`] — [`SessionTokens`], cache, IST scheduler
 //! - [`edis`] — CDSL TPIN batch pre-authorization
@@ -18,11 +19,13 @@ pub mod crypto;
 pub mod edis;
 pub mod error;
 pub mod login;
+pub mod session_store;
 pub mod tokens;
 pub mod totp;
 
 pub use credentials::{
-    BrokerCredentials, BrokerName, CredentialStore, EnvCredentialStore, MemoryCredentialStore,
+    BrokerCredentials, BrokerName, CredentialStore, EnvCredentialStore, FileCredentialStore,
+    MemoryCredentialStore,
 };
 pub use edis::{
     CdslGateway, EdisEntry, EdisOutcome, EdisPreAuthorizer, EdisRequest, EdisStatus,
@@ -34,6 +37,7 @@ pub use login::{
     ReqwestAuthHttpClient, UpstoxLoginConfig, UpstoxOauthLogin, ZerodhaHeadlessLogin,
     ZerodhaLoginConfig, extract_code_from_redirect,
 };
+pub use session_store::{EncryptedFileSessionStore, MemorySessionStore, SessionKey, SessionStore};
 pub use tokens::{
     DailyRefreshScheduler, IST_OFFSET_SECS, SessionManager, SessionTokens, TokenCache, next_ist_run,
 };

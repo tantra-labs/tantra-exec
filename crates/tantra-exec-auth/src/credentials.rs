@@ -2,8 +2,10 @@
 //!
 //! Secrets are sourced from (in order of security):
 //! 1. The native OS keyring via `keyring-rs` (feature `keyring`)
-//! 2. Environment variables (`HONBA_{BROKER}_{FIELD}`) for headless servers
-//! 3. An in-process memory store for deterministic tests
+//! 2. Environment variables (`TANTRA_{BROKER}_{FIELD}`, optionally `..._FILE`)
+//!    for headless servers; legacy `HONBA_*` names are a deprecated alias
+//! 3. A read-only mounted-secret directory ([`FileCredentialStore`])
+//! 4. An in-process memory store for deterministic tests
 
 use crate::error::AuthError;
 use serde::{Deserialize, Serialize};
@@ -32,8 +34,13 @@ impl BrokerName {
         }
     }
 
-    /// Environment variable prefix, e.g. `HONBA_ZERODHA_API_KEY`.
+    /// Environment variable prefix, e.g. `TANTRA_ZERODHA_API_KEY`.
     fn env_prefix(self) -> String {
+        format!("TANTRA_{}", self.as_str().to_uppercase())
+    }
+
+    /// Deprecated legacy prefix, e.g. `HONBA_ZERODHA_API_KEY`.
+    fn legacy_env_prefix(self) -> String {
         format!("HONBA_{}", self.as_str().to_uppercase())
     }
 }
@@ -156,54 +163,198 @@ pub trait CredentialStore: Send + Sync {
 
 /// Environment-variable backed credential store.
 ///
-/// Reads `HONBA_{BROKER}_API_KEY`, `HONBA_{BROKER}_API_SECRET`,
-/// `HONBA_{BROKER}_USER_ID`, `HONBA_{BROKER}_PASSWORD`,
-/// `HONBA_{BROKER}_TOTP_SEED`, `HONBA_{BROKER}_TPIN`, and
-/// `HONBA_{BROKER}_REDIRECT_URI`.
+/// Per field the precedence is `TANTRA_{BROKER}_{FIELD}_FILE` (path to a file
+/// holding the value) > `TANTRA_{BROKER}_{FIELD}` > legacy
+/// `HONBA_{BROKER}_{FIELD}` (deprecated alias, logs a warning).
+/// Fields: `API_KEY`, `API_SECRET`, `USER_ID`, `PASSWORD`, `TOTP_SEED`,
+/// `TPIN`, `REDIRECT_URI`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EnvCredentialStore;
 
 impl EnvCredentialStore {
-    fn read_env(prefix: &str, field: &str) -> Option<String> {
-        let key = format!("{prefix}_{field}");
-        std::env::var(&key).ok().filter(|v| !v.trim().is_empty())
+    async fn read_field(broker: BrokerName, field: &str) -> Result<Option<String>, AuthError> {
+        let prefix = broker.env_prefix();
+        let file_var = format!("{prefix}_{field}_FILE");
+        if let Some(path) = std::env::var(&file_var)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
+            let raw = tokio::fs::read_to_string(&path).await.map_err(|e| {
+                AuthError::Config(format!(
+                    "cannot read file named by {file_var}: {}",
+                    e.kind()
+                ))
+            })?;
+            let v = raw.trim_end().to_string();
+            return Ok((!v.trim().is_empty()).then_some(v));
+        }
+        let var = format!("{prefix}_{field}");
+        if let Some(v) = std::env::var(&var).ok().filter(|v| !v.trim().is_empty()) {
+            return Ok(Some(v));
+        }
+        let legacy = format!("{}_{field}", broker.legacy_env_prefix());
+        if let Some(v) = std::env::var(&legacy).ok().filter(|v| !v.trim().is_empty()) {
+            tracing::warn!(var = %legacy, "deprecated HONBA_* credential variable; rename to TANTRA_*");
+            return Ok(Some(v));
+        }
+        Ok(None)
     }
 }
 
 #[async_trait::async_trait]
 impl CredentialStore for EnvCredentialStore {
     async fn load(&self, broker: BrokerName) -> Result<Option<BrokerCredentials>, AuthError> {
-        let prefix = broker.env_prefix();
-        let api_key = Self::read_env(&prefix, "API_KEY");
-        if api_key.is_none() {
+        let Some(api_key) = Self::read_field(broker, "API_KEY").await? else {
             // Nothing configured for this broker at all.
             return Ok(None);
-        }
+        };
         Ok(Some(BrokerCredentials {
             broker: broker.as_str().to_string(),
-            api_key: api_key.unwrap_or_default(),
+            api_key,
             api_secret: SecretString::new(
-                Self::read_env(&prefix, "API_SECRET").unwrap_or_default(),
+                Self::read_field(broker, "API_SECRET")
+                    .await?
+                    .unwrap_or_default(),
             ),
-            user_id: Self::read_env(&prefix, "USER_ID").unwrap_or_default(),
-            password: SecretString::new(Self::read_env(&prefix, "PASSWORD").unwrap_or_default()),
-            totp_seed: SecretString::new(Self::read_env(&prefix, "TOTP_SEED").unwrap_or_default()),
-            tpin: SecretString::new(Self::read_env(&prefix, "TPIN").unwrap_or_default()),
-            redirect_uri: Self::read_env(&prefix, "REDIRECT_URI").unwrap_or_default(),
+            user_id: Self::read_field(broker, "USER_ID")
+                .await?
+                .unwrap_or_default(),
+            password: SecretString::new(
+                Self::read_field(broker, "PASSWORD")
+                    .await?
+                    .unwrap_or_default(),
+            ),
+            totp_seed: SecretString::new(
+                Self::read_field(broker, "TOTP_SEED")
+                    .await?
+                    .unwrap_or_default(),
+            ),
+            tpin: SecretString::new(Self::read_field(broker, "TPIN").await?.unwrap_or_default()),
+            redirect_uri: Self::read_field(broker, "REDIRECT_URI")
+                .await?
+                .unwrap_or_default(),
         }))
     }
 
     /// Env stores are read-only: set environment variables instead.
     async fn save(&self, _creds: &BrokerCredentials) -> Result<(), AuthError> {
         Err(AuthError::Config(
-            "env credential store is read-only; export HONBA_* variables instead".into(),
+            "env credential store is read-only; export TANTRA_* variables instead".into(),
         ))
     }
 
     /// Env stores are read-only.
     async fn delete(&self, _broker: BrokerName) -> Result<(), AuthError> {
         Err(AuthError::Config(
-            "env credential store is read-only; unset HONBA_* variables instead".into(),
+            "env credential store is read-only; unset TANTRA_* variables instead".into(),
+        ))
+    }
+}
+
+/// Read-only credential store over a mounted-secret directory
+/// (Kubernetes secret volume layout): `<root>/<broker>/<field>` with
+/// lowercase field names `api_key`, `api_secret`, `user_id`, `password`,
+/// `totp_seed`, `tpin`, `redirect_uri`.
+///
+/// On unix, a secret file with any world permission bit (`mode & 0o007`) is
+/// rejected. Group-readable files (k8s `defaultMode` 0440) are accepted.
+#[derive(Debug, Clone)]
+pub struct FileCredentialStore {
+    root: std::path::PathBuf,
+}
+
+impl FileCredentialStore {
+    /// Store rooted at `root`.
+    pub fn new(root: impl Into<std::path::PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    async fn read_field(
+        &self,
+        broker: BrokerName,
+        field: &str,
+    ) -> Result<Option<String>, AuthError> {
+        let path = self.root.join(broker.as_str()).join(field);
+        let meta = match tokio::fs::metadata(&path).await {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(AuthError::Config(format!(
+                    "cannot stat credential file {}: {}",
+                    path.display(),
+                    e.kind()
+                )));
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o007 != 0 {
+                return Err(AuthError::Config(format!(
+                    "credential file {} is world-accessible; chmod o-rwx",
+                    path.display()
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+        let raw = tokio::fs::read_to_string(&path).await.map_err(|e| {
+            AuthError::Config(format!(
+                "cannot read credential file {}: {}",
+                path.display(),
+                e.kind()
+            ))
+        })?;
+        let v = raw.trim_end().to_string();
+        Ok((!v.trim().is_empty()).then_some(v))
+    }
+}
+
+#[async_trait::async_trait]
+impl CredentialStore for FileCredentialStore {
+    async fn load(&self, broker: BrokerName) -> Result<Option<BrokerCredentials>, AuthError> {
+        let Some(api_key) = self.read_field(broker, "api_key").await? else {
+            return Ok(None);
+        };
+        Ok(Some(BrokerCredentials {
+            broker: broker.as_str().to_string(),
+            api_key,
+            api_secret: SecretString::new(
+                self.read_field(broker, "api_secret")
+                    .await?
+                    .unwrap_or_default(),
+            ),
+            user_id: self
+                .read_field(broker, "user_id")
+                .await?
+                .unwrap_or_default(),
+            password: SecretString::new(
+                self.read_field(broker, "password")
+                    .await?
+                    .unwrap_or_default(),
+            ),
+            totp_seed: SecretString::new(
+                self.read_field(broker, "totp_seed")
+                    .await?
+                    .unwrap_or_default(),
+            ),
+            tpin: SecretString::new(self.read_field(broker, "tpin").await?.unwrap_or_default()),
+            redirect_uri: self
+                .read_field(broker, "redirect_uri")
+                .await?
+                .unwrap_or_default(),
+        }))
+    }
+
+    async fn save(&self, _creds: &BrokerCredentials) -> Result<(), AuthError> {
+        Err(AuthError::Config(
+            "file credential store is read-only; provision the secret volume instead".into(),
+        ))
+    }
+
+    async fn delete(&self, _broker: BrokerName) -> Result<(), AuthError> {
+        Err(AuthError::Config(
+            "file credential store is read-only; remove the secret volume entry instead".into(),
         ))
     }
 }

@@ -13,6 +13,7 @@ use tokio::sync::Mutex;
 use crate::credentials::{BrokerName, CredentialStore};
 use crate::error::AuthError;
 use crate::login::LoginFlow;
+use crate::session_store::SessionStore;
 
 /// Broker session tokens with expiry accounting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +142,8 @@ pub struct SessionManager {
     cache: Arc<TokenCache>,
     /// Proactive refresh buffer (default 30 minutes).
     refresh_buffer: ChronoDuration,
+    /// Optional durable session persistence.
+    sessions: Option<Arc<dyn SessionStore>>,
 }
 
 impl SessionManager {
@@ -151,6 +154,7 @@ impl SessionManager {
             flows: HashMap::new(),
             cache,
             refresh_buffer: ChronoDuration::minutes(30),
+            sessions: None,
         }
     }
 
@@ -163,6 +167,12 @@ impl SessionManager {
     /// Override the proactive refresh buffer.
     pub fn with_refresh_buffer(mut self, buffer: ChronoDuration) -> Self {
         self.refresh_buffer = buffer;
+        self
+    }
+
+    /// Persist sessions through `store` so restarts reuse a valid login.
+    pub fn with_session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
+        self.sessions = Some(store);
         self
     }
 
@@ -186,6 +196,24 @@ impl SessionManager {
             return Ok(tokens);
         }
 
+        if let Some(sessions) = &self.sessions {
+            match sessions.load(broker).await {
+                Ok(Some(tokens))
+                    if !tokens.is_expired(now)
+                        && !tokens.expires_within(now, self.refresh_buffer) =>
+                {
+                    self.cache.store(broker, tokens.clone()).await;
+                    return Ok(tokens);
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    broker = broker.as_str(),
+                    "session restore failed"
+                ),
+            }
+        }
+
         let flow = self
             .flows
             .get(broker.as_str())
@@ -205,6 +233,11 @@ impl SessionManager {
 
         let tokens = flow.login(&creds, now).await?;
         self.cache.store(broker, tokens.clone()).await;
+        if let Some(sessions) = &self.sessions
+            && let Err(e) = sessions.save(broker, &tokens).await
+        {
+            tracing::warn!(error = %e, broker = broker.as_str(), "session persist failed");
+        }
         Ok(tokens)
     }
 
@@ -215,6 +248,11 @@ impl SessionManager {
         now: DateTime<Utc>,
     ) -> Result<SessionTokens, AuthError> {
         self.cache.invalidate(broker).await;
+        if let Some(sessions) = &self.sessions
+            && let Err(e) = sessions.clear(broker).await
+        {
+            tracing::warn!(error = %e, broker = broker.as_str(), "session clear failed");
+        }
         self.session(broker, now).await
     }
 }
