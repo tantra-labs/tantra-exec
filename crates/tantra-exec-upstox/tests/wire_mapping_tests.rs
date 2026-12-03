@@ -64,14 +64,32 @@ fn order_type_maps_shapes_and_prices() {
     let trigger = Price::from_rupees("51200").unwrap();
 
     assert_eq!(
-        mapping::order_type("LIMIT", Some(json!("470.25")), None),
+        mapping::order_type("LIMIT", Some(json!("470.25")), None).unwrap(),
         OrderType::Limit(price)
     );
     assert_eq!(
-        mapping::order_type("SL-M", None, Some(json!("51200"))),
+        mapping::order_type("SL-M", None, Some(json!("51200"))).unwrap(),
         OrderType::StopLoss(trigger)
     );
-    assert_eq!(mapping::order_type("MARKET", None, None), OrderType::Market);
+    assert_eq!(
+        mapping::order_type("MARKET", None, None).unwrap(),
+        OrderType::Market
+    );
     // Unmapped order types (AMO scheduling tokens etc.) default to market.
-    assert_eq!(mapping::order_type("AMO", None, None), OrderType::Market);
+    assert_eq!(
+        mapping::order_type("AMO", None, None).unwrap(),
+        OrderType::Market
+    );
+}
+
+#[test]
+fn order_type_never_fabricates_missing_prices() {
+    assert!(mapping::order_type("LIMIT", None, None).is_err());
+    assert!(mapping::order_type("LIMIT", Some(json!("junk")), None).is_err());
+    assert!(mapping::order_type("SL-M", Some(json!("1.0")), None).is_err());
+    assert!(mapping::order_type("SL", Some(json!("1.0")), None).is_err());
+    assert_eq!(
+        mapping::order_type("MARKET", Some(json!(0)), Some(json!(0))).unwrap(),
+        OrderType::Market
+    );
 }

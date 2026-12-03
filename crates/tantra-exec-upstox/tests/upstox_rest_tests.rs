@@ -335,7 +335,8 @@ async fn order_book_maps_lowercase_statuses_and_sls() {
                         "order_type": "MARKET",
                         "status": "rejected",
                         "status_message": "insufficient margin",
-                        "quantity": 5
+                        "quantity": 5,
+                        "filled_quantity": 0
                     }
                 ]
             }))
@@ -510,5 +511,73 @@ fn classify(err: &BrokerError) -> &'static str {
         BrokerError::InvalidRequest(_) => "InvalidRequest",
         BrokerError::RateLimited(_) => "RateLimited",
         _ => "Other",
+    }
+}
+
+async fn positions_with(data: Value) -> Result<Vec<tantra_exec_core::BrokerPosition>, BrokerError> {
+    let app = Router::new().route(
+        "/portfolio/short-term-positions",
+        get(move || {
+            let data = data.clone();
+            async move { Json(json!({"status": "success", "data": data})) }
+        })
+        .with_state(()),
+    );
+    let base = spawn_mock(app).await;
+    UpstoxExecutor::with_base_url("k", "t", base)
+        .fetch_positions()
+        .await
+}
+
+#[tokio::test]
+async fn position_missing_net_price_or_quantity_is_error() {
+    let no_price = positions_with(json!([{
+        "quantity": 2, "product": "D",
+        "instrument_token": "NSE_EQ|INE062A00720", "tradingsymbol": "SBIN-EQ"
+    }]))
+    .await;
+    assert!(no_price.is_err());
+    let no_qty = positions_with(json!([{
+        "net_price": 1, "product": "D",
+        "instrument_token": "NSE_EQ|INE062A00720", "tradingsymbol": "SBIN-EQ"
+    }]))
+    .await;
+    assert!(no_qty.is_err());
+}
+
+#[tokio::test]
+async fn flat_position_with_explicit_zero_quantity_is_valid() {
+    let ok = positions_with(json!([{
+        "quantity": "0", "net_price": "0", "product": "D",
+        "instrument_token": "NSE_EQ|INE062A00720", "tradingsymbol": "SBIN-EQ"
+    }]))
+    .await
+    .expect("flat position");
+    assert_eq!(ok[0].side, PositionSide::Flat);
+}
+
+#[tokio::test]
+async fn order_book_missing_quantity_or_limit_price_is_error() {
+    for order in [
+        json!({"order_id": "1", "exchange": "NSE", "instrument_token": "NSE_EQ|INE062A00720",
+               "tradingsymbol": "SBIN-EQ", "transaction_type": "BUY", "order_type": "MARKET",
+               "status": "open", "filled_quantity": 0}),
+        json!({"order_id": "2", "exchange": "NSE", "instrument_token": "NSE_EQ|INE062A00720",
+               "tradingsymbol": "SBIN-EQ", "transaction_type": "BUY", "order_type": "LIMIT",
+               "status": "open", "quantity": 1, "filled_quantity": 0}),
+    ] {
+        let app = Router::new().route(
+            "/order/book",
+            get(move || {
+                let order = order.clone();
+                async move { Json(json!({"status": "success", "data": [order]})) }
+            })
+            .with_state(()),
+        );
+        let base = spawn_mock(app).await;
+        let r = UpstoxExecutor::with_base_url("k", "t", base)
+            .fetch_order_book()
+            .await;
+        assert!(r.is_err());
     }
 }

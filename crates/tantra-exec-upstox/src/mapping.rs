@@ -11,8 +11,8 @@
 
 use serde_json::Value;
 use tantra_core::{Exchange, OrderSide, OrderStatus, OrderType, Price};
-use tantra_exec_core::wire;
 use tantra_exec_core::wiring::{BrokerEnumMap, OrderTypeKind};
+use tantra_exec_core::{BrokerError, wire};
 
 /// Upstox v2 order-status tokens → canonical [`OrderStatus`].
 ///
@@ -92,15 +92,33 @@ pub const UPSTOX_ORDER_TYPE: BrokerEnumMap<OrderTypeKind> = BrokerEnumMap::new(&
 ///
 /// Unmapped order types (AMO scheduling legs, exotic varieties) default to
 /// [`OrderType::Market`], matching the previous match-chain behavior.
-pub fn order_type(order_type: &str, price: Option<Value>, trigger: Option<Value>) -> OrderType {
-    let price = price
-        .and_then(|v| wire::price_from_json(&v))
-        .unwrap_or(Price::ZERO);
-    let trigger = trigger
-        .and_then(|v| wire::price_from_json(&v))
-        .unwrap_or(Price::ZERO);
-    UPSTOX_ORDER_TYPE
+pub fn order_type(
+    order_type: &str,
+    price: Option<Value>,
+    trigger: Option<Value>,
+) -> Result<OrderType, BrokerError> {
+    let price = price.and_then(|v| wire::price_from_json(&v));
+    let trigger = trigger.and_then(|v| wire::price_from_json(&v));
+    let kind = UPSTOX_ORDER_TYPE
         .get(order_type)
-        .unwrap_or(OrderTypeKind::Market)
-        .into_order_type(price, trigger)
+        .unwrap_or(OrderTypeKind::Market);
+    let missing = |field: &str| {
+        BrokerError::Transport(format!(
+            "upstox order payload missing {field} for {order_type}"
+        ))
+    };
+    let (price, trigger) = match kind {
+        // Genuine wire zeros for MARKET are irrelevant to the order shape.
+        OrderTypeKind::Market => (Price::ZERO, Price::ZERO),
+        OrderTypeKind::Limit => (price.ok_or_else(|| missing("price"))?, Price::ZERO),
+        OrderTypeKind::StopLoss => (
+            Price::ZERO,
+            trigger.ok_or_else(|| missing("trigger_price"))?,
+        ),
+        OrderTypeKind::StopLimit => (
+            price.ok_or_else(|| missing("price"))?,
+            trigger.ok_or_else(|| missing("trigger_price"))?,
+        ),
+    };
+    Ok(kind.into_order_type(price, trigger))
 }

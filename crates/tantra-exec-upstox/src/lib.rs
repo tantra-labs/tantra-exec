@@ -391,7 +391,7 @@ fn side_of(order: &UpstoxOrderWire) -> OrderSide {
     mapping::order_side(order.transaction_type.as_deref().unwrap_or_default())
 }
 
-fn order_type_of(order: &UpstoxOrderWire) -> OrderType {
+fn order_type_of(order: &UpstoxOrderWire) -> Result<OrderType, BrokerError> {
     mapping::order_type(
         order.order_type.as_deref().unwrap_or_default(),
         order.price.clone(),
@@ -500,11 +500,15 @@ struct UpstoxPositionWire {
     last_price: Option<Value>,
 }
 
-fn quantity_field(value: &Option<Value>) -> Quantity {
+fn quantity_field(
+    value: &Option<Value>,
+    order_id: &str,
+    field: &str,
+) -> Result<Quantity, BrokerError> {
     value
         .as_ref()
         .and_then(wire::quantity_from_json)
-        .unwrap_or(Quantity::ZERO)
+        .ok_or_else(|| BrokerError::Transport(format!("upstox order {order_id} missing {field}")))
 }
 
 #[async_trait]
@@ -580,11 +584,10 @@ impl BrokerExecutor for UpstoxExecutor {
                 .ok_or_else(|| BrokerError::OrderNotFound(order_id.to_string()))?
         };
         let payload = UpstoxOrderPayload {
-            quantity: quantity_to_u32_exact(
-                new_quantity
-                    .map(|q| q.value())
-                    .unwrap_or_else(|| quantity_field(&current.quantity).value()),
-            )?,
+            quantity: quantity_to_u32_exact(match new_quantity {
+                Some(q) => q.value(),
+                None => quantity_field(&current.quantity, order_id, "quantity")?.value(),
+            })?,
             product: current
                 .product
                 .clone()
@@ -669,9 +672,13 @@ impl BrokerExecutor for UpstoxExecutor {
                     tag: o.tag.clone(),
                     instrument,
                     side: side_of(&o),
-                    order_type: order_type_of(&o),
-                    quantity: quantity_field(&o.quantity),
-                    filled_quantity: quantity_field(&o.filled_quantity),
+                    order_type: order_type_of(&o)?,
+                    quantity: quantity_field(&o.quantity, &o.order_id, "quantity")?,
+                    filled_quantity: quantity_field(
+                        &o.filled_quantity,
+                        &o.order_id,
+                        "filled_quantity",
+                    )?,
                     price: o.price.as_ref().and_then(wire::price_from_json),
                     trigger_price: o.trigger_price.as_ref().and_then(wire::price_from_json),
                     status: status_of(&o),
@@ -698,11 +705,24 @@ impl BrokerExecutor for UpstoxExecutor {
                     p.tradingsymbol.as_deref(),
                     p.isin.as_deref(),
                 )?;
+                let sym = p.tradingsymbol.as_deref().unwrap_or("?");
                 let qty = p
                     .quantity
                     .as_ref()
                     .and_then(wire::decimal_from_json)
-                    .unwrap_or(Decimal::ZERO);
+                    .ok_or_else(|| {
+                        BrokerError::Transport(format!("upstox position {sym} missing quantity"))
+                    })?;
+                let quantity = Quantity::try_new(qty.abs()).map_err(|e| {
+                    BrokerError::Transport(format!("upstox position {sym} invalid quantity: {e}"))
+                })?;
+                let average_price = p
+                    .net_price
+                    .as_ref()
+                    .and_then(wire::price_from_json)
+                    .ok_or_else(|| {
+                        BrokerError::Transport(format!("upstox position {sym} missing net_price"))
+                    })?;
                 let side = if qty.is_zero() {
                     PositionSide::Flat
                 } else if qty.is_sign_negative() {
@@ -718,12 +738,8 @@ impl BrokerExecutor for UpstoxExecutor {
                         .and_then(ProductType::from_upstox)
                         .unwrap_or(self.product),
                     side,
-                    quantity: Quantity::try_new(qty.abs()).unwrap_or(Quantity::ZERO),
-                    average_price: p
-                        .net_price
-                        .as_ref()
-                        .and_then(wire::price_from_json)
-                        .unwrap_or(Price::ZERO),
+                    quantity,
+                    average_price,
                     realized_pnl: p
                         .pnl
                         .as_ref()

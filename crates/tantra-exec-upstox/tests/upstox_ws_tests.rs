@@ -83,6 +83,7 @@ async fn open_rejected_cancelled_map_and_deltas_track() {
         "order_id": "240221000010012",
         "quantity": 5,
         "filled_quantity": 0,
+        "average_price": 100.5,
         "exchange": "BSE",
         "instrument_token": "BSE_EQ|INE002A00714",
         "transaction_type": "SELL",
@@ -295,4 +296,21 @@ async fn complete_drops_delta_tracker_so_replay_reemits_same_fill_id() {
         }
     }
     assert_eq!(ids[0], ids[1]);
+}
+
+#[tokio::test]
+async fn fill_without_any_price_is_dropped_not_zero_priced() {
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let tag = tantra_exec_core::OrderTag::encode_uuid_full(uuid::Uuid::new_v4());
+    let mut stream = UpstoxOrderStream::new(rx);
+    let mut v: Value = serde_json::from_str(&frame_with("complete", 10, &tag)).expect("json");
+    v["average_price"] = json!(0);
+    v["price"] = json!(0);
+    tx.send(v.to_string()).unwrap();
+    drop(tx);
+    let next = stream.next_event().await;
+    assert!(
+        !matches!(next, Ok(BrokerExecutionEvent::Fill(_))),
+        "fill with no price must not be fabricated: {next:?}"
+    );
 }
