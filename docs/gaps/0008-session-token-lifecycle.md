@@ -27,5 +27,5 @@ After the daily roll-off every REST and WS call fails until a process restart. O
 
 ## Related
 
-- [0007](0007-secret-types-redaction-zeroize.md) (secret types), [0012](0012-credential-sourcing-and-legacy-env.md) (shared session store).
+- Closed 0007 (secret types: `SecretString` in `SessionTokens`) and closed 0012 (`SessionStore` port + `EncryptedFileSessionStore`, wired through `SessionManager::with_session_store`); see `README.md` Closed Gaps.
 - Plan 0004 R4 (one session per API key implies a singleton login owner).

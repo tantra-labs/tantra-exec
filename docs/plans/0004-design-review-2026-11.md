@@ -16,12 +16,12 @@ This plan makes submission idempotent with an explicit unknown-outcome state, ma
 | [0004 (closed)](../gaps/README.md#closed-gaps) | Idempotent submit and unknown-outcome handling | design-flaw | closed |
 | 0005 | Durable order-id map and reconcile on reconnect | design-flaw | high — **closed 2026-12-02** (`686d92f`..`f1dffbd`; durable store: `tantra-runtime` gap 0052) |
 | [0006](../gaps/0006-slicer-durable-state-and-clock.md) | Slicer durable parent state and injected clock | design-flaw | high |
-| [0007](../gaps/0007-secret-types-redaction-zeroize.md) | Secret types: redaction and zeroize | design-flaw | high |
+| 0007 *(closed 2026-12-03, `92dd2fa`)* | Secret types: redaction and zeroize | design-flaw | high |
 | [0008](../gaps/0008-session-token-lifecycle.md) | Session token lifecycle and refresh | design-flaw | high |
 | [0009](../gaps/0009-audit-wal-integrity.md) | Audit WAL integrity | design-flaw | high |
 | [0010](../gaps/0010-rate-limiter-design.md) | Rate limiter design | design-flaw | medium |
 | [0011](../gaps/0011-order-normalisation-tick-lot-validity.md) | Order normalisation: tick, lot, TIF, algo id | design-flaw | medium |
-| [0012](../gaps/0012-credential-sourcing-and-legacy-env.md) | Credential sourcing and legacy env names | deployment | medium |
+| 0012 *(closed 2026-12-03, `c7879cc`)* | Credential sourcing and legacy env names | deployment | medium |
 
 Plan-only items (no standalone gap doc):
 
