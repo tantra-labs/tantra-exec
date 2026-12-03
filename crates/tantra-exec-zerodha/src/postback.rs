@@ -50,7 +50,7 @@ pub struct PostbackConfig {
     /// Route path Kite posts to (defaults to [`POSTBACK_DEFAULT_PATH`]).
     pub path: String,
     /// Kite Connect API secret used for checksum verification.
-    pub api_secret: String,
+    pub api_secret: tantra_core::SecretString,
     /// Optional `(store, account)` used to resolve a fill's client order id
     /// when the postback tag is not an exact client UUID.
     pub correlation: Option<(Arc<dyn OrderCorrelationStore>, String)>,
@@ -73,7 +73,7 @@ impl PostbackConfig {
         Self {
             addr,
             path: POSTBACK_DEFAULT_PATH.to_string(),
-            api_secret: api_secret.into(),
+            api_secret: tantra_core::SecretString::new(api_secret),
             correlation: None,
         }
     }
@@ -182,7 +182,7 @@ pub struct KitePostback {
 
 #[derive(Clone)]
 struct PostbackState {
-    api_secret: String,
+    api_secret: tantra_core::SecretString,
     correlation: Option<(Arc<dyn OrderCorrelationStore>, String)>,
     events: ExecutionEventSink,
     /// cumulative filled quantity per broker order id (for UPDATE deltas)
@@ -259,7 +259,12 @@ async fn handle_postback(State(state): State<Arc<PostbackState>>, body: Bytes) -
         .correlation
         .as_ref()
         .map(|(store, account)| (store.as_ref(), account.as_str()));
-    let mutations = decode_postback_payload(&payload, &state.api_secret, &mut fills, correlation);
+    let mutations = decode_postback_payload(
+        &payload,
+        state.api_secret.expose_secret(),
+        &mut fills,
+        correlation,
+    );
     let events = match mutations {
         Ok(events) => events,
         Err(BrokerError::InvalidRequest(msg)) => {

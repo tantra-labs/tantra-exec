@@ -12,9 +12,9 @@ use tantra_exec_core::{BrokerError, BrokerExecutor};
 fn session_tokens() -> SessionTokens {
     let now = Utc::now();
     SessionTokens {
-        access_token: "jwt.access.token".to_string(),
-        refresh_token: Some("refresh".to_string()),
-        feed_token: Some("feed.token".to_string()),
+        access_token: "jwt.access.token".into(),
+        refresh_token: Some("refresh".into()),
+        feed_token: Some("feed.token".into()),
         issued_at: now,
         expires_at: now + chrono::Duration::hours(6),
     }

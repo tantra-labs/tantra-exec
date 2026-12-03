@@ -8,6 +8,7 @@
 use crate::error::AuthError;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
+use tantra_core::SecretString;
 use tokio::sync::Mutex as AsyncMutex;
 
 /// Supported brokers with dedicated headless login flows.
@@ -53,35 +54,87 @@ impl FromStr for BrokerName {
 }
 
 /// Broker login credentials for headless session bootstrap.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Secret fields are [`SecretString`]: redacted in `Debug`, zeroized on drop.
+/// The struct deliberately does NOT implement `Serialize`; the single
+/// deliberate exposure boundary is [`BrokerCredentials::to_storage_json`].
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct BrokerCredentials {
     /// Broker adapter name
     pub broker: String,
     /// API key (public app identifier)
     pub api_key: String,
     /// API secret (used for login checksums / token exchange)
-    pub api_secret: String,
+    pub api_secret: SecretString,
     /// User/client id (Zerodha: "AB1234", Angel One: client code)
     pub user_id: String,
     /// Login password (broker web password)
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub password: String,
+    #[serde(default)]
+    pub password: SecretString,
     /// Base32 TOTP seed for RFC 6238 codes
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub totp_seed: String,
+    #[serde(default)]
+    pub totp_seed: SecretString,
     /// CDSL eDIS TPIN (delivery authorization)
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub tpin: String,
+    #[serde(default)]
+    pub tpin: SecretString,
     /// OAuth2 redirect URI (Upstox)
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub redirect_uri: String,
+}
+
+impl std::fmt::Debug for BrokerCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrokerCredentials")
+            .field("broker", &self.broker)
+            .field("api_key", &self.api_key)
+            .field("api_secret", &"[REDACTED]")
+            .field("user_id", &self.user_id)
+            .field("password", &"[REDACTED]")
+            .field("totp_seed", &"[REDACTED]")
+            .field("tpin", &"[REDACTED]")
+            .field("redirect_uri", &self.redirect_uri)
+            .finish()
+    }
+}
+
+#[cfg(feature = "keyring")]
+#[derive(Serialize)]
+struct StoredCredentials<'a> {
+    broker: &'a str,
+    api_key: &'a str,
+    api_secret: &'a str,
+    user_id: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    password: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    totp_seed: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    tpin: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    redirect_uri: &'a str,
 }
 
 impl BrokerCredentials {
     /// A 6-digit TOTP for the standard broker authenticator configuration.
     pub fn totp_code_at(&self, unix_seconds: u64) -> Result<String, AuthError> {
-        let totp = crate::totp::Totp::from_base32(&self.totp_seed)?;
+        let totp = crate::totp::Totp::from_base32(self.totp_seed.expose_secret())?;
         Ok(totp.code_at(unix_seconds))
+    }
+
+    /// Serialize secrets in the clear for the OS keyring. This is the one
+    /// deliberate exposure boundary; the output must go straight to the keyring.
+    #[cfg(feature = "keyring")]
+    fn to_storage_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(&StoredCredentials {
+            broker: &self.broker,
+            api_key: &self.api_key,
+            api_secret: self.api_secret.expose_secret(),
+            user_id: &self.user_id,
+            password: self.password.expose_secret(),
+            totp_seed: self.totp_seed.expose_secret(),
+            tpin: self.tpin.expose_secret(),
+            redirect_uri: &self.redirect_uri,
+        })
     }
 }
 
@@ -129,11 +182,13 @@ impl CredentialStore for EnvCredentialStore {
         Ok(Some(BrokerCredentials {
             broker: broker.as_str().to_string(),
             api_key: api_key.unwrap_or_default(),
-            api_secret: Self::read_env(&prefix, "API_SECRET").unwrap_or_default(),
+            api_secret: SecretString::new(
+                Self::read_env(&prefix, "API_SECRET").unwrap_or_default(),
+            ),
             user_id: Self::read_env(&prefix, "USER_ID").unwrap_or_default(),
-            password: Self::read_env(&prefix, "PASSWORD").unwrap_or_default(),
-            totp_seed: Self::read_env(&prefix, "TOTP_SEED").unwrap_or_default(),
-            tpin: Self::read_env(&prefix, "TPIN").unwrap_or_default(),
+            password: SecretString::new(Self::read_env(&prefix, "PASSWORD").unwrap_or_default()),
+            totp_seed: SecretString::new(Self::read_env(&prefix, "TOTP_SEED").unwrap_or_default()),
+            tpin: SecretString::new(Self::read_env(&prefix, "TPIN").unwrap_or_default()),
             redirect_uri: Self::read_env(&prefix, "REDIRECT_URI").unwrap_or_default(),
         }))
     }
@@ -233,7 +288,8 @@ impl CredentialStore for KeyringCredentialStore {
 
     async fn save(&self, creds: &BrokerCredentials) -> Result<(), AuthError> {
         let broker = BrokerName::from_str(&creds.broker)?;
-        let json = serde_json::to_string(creds)
+        let json = creds
+            .to_storage_json()
             .map_err(|e| AuthError::Keyring(format!("credential serialize error: {e}")))?;
         self.entry(broker)?
             .set_password(&json)

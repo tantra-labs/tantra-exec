@@ -397,7 +397,7 @@ impl ExecutionStream for AngelOneOrderStream {
 #[derive(Debug, Clone)]
 pub struct FeedConnectConfig {
     /// SmartAPI `feed_token` (Authorization: Bearer …) on the handshake.
-    pub feed_token: String,
+    pub feed_token: tantra_core::SecretString,
     /// Max reconnect attempts per epoch.
     pub max_attempts: u32,
     /// Initial reconnect delay (doubles up to `max_backoff`).
@@ -412,7 +412,7 @@ impl FeedConnectConfig {
     /// Config with production defaults for the given feed token.
     pub fn new(feed_token: impl Into<String>) -> Self {
         Self {
-            feed_token: feed_token.into(),
+            feed_token: tantra_core::SecretString::new(feed_token),
             max_attempts: 8,
             backoff: Duration::from_secs(2),
             max_backoff: Duration::from_secs(30),
@@ -450,7 +450,7 @@ pub async fn spawn_order_updates_with(
                 })?;
                 request.headers_mut().insert(
                     WS_AUTH,
-                    format!("Bearer {}", config.feed_token)
+                    format!("Bearer {}", config.feed_token.expose_secret())
                         .parse()
                         .map_err(|e| {
                             BrokerError::Auth(format!("angelone feed auth header: {e}"))

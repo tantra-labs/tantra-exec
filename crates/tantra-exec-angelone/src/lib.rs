@@ -265,8 +265,8 @@ fn parse_order_snapshot(row: &Value) -> Result<OrderSnapshot, BrokerError> {
 pub struct AngelOneExecutor {
     client: reqwest::Client,
     base_url: String,
-    access_token: String,
-    feed_token: Option<String>,
+    access_token: tantra_core::SecretString,
+    feed_token: Option<tantra_core::SecretString>,
     client_code: String,
     api_key: String,
     expires_at: DateTime<Utc>,
@@ -328,7 +328,9 @@ impl AngelOneExecutor {
 
     /// Feed token for the SmartStream order feed.
     pub fn feed_token(&self) -> Option<&str> {
-        self.feed_token.as_deref()
+        self.feed_token
+            .as_ref()
+            .map(tantra_core::SecretString::expose_secret)
     }
 
     /// SmartAPI sessions expire at 03:30 IST on the next run; this exposes the
@@ -359,7 +361,7 @@ impl AngelOneExecutor {
         let mut builder = self
             .client
             .request(method, format!("{}{}", self.base_url, path))
-            .bearer_auth(&self.access_token)
+            .bearer_auth(self.access_token.expose_secret())
             .header("X-ClientCode", &self.client_code)
             .header("X-ApiKey", &self.api_key)
             .header("X-ClientLocalIP", "127.0.0.1")

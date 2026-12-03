@@ -22,7 +22,7 @@ fn t0() -> DateTime<Utc> {
 
 fn tokens(broker: &str) -> SessionTokens {
     SessionTokens {
-        access_token: format!("at-{broker}"),
+        access_token: format!("at-{broker}").into(),
         refresh_token: None,
         feed_token: None,
         issued_at: t0(),
@@ -45,7 +45,8 @@ async fn cache_returns_valid_sessions_and_invalidates() {
             .valid(BrokerName::Zerodha, t0())
             .await
             .unwrap()
-            .access_token,
+            .access_token
+            .expose_secret(),
         "at-zerodha"
     );
 
@@ -136,12 +137,12 @@ async fn manager_caches_session_between_calls() {
     .with_flow(BrokerName::Zerodha, flow.clone() as Arc<dyn LoginFlow>);
 
     let first = manager.session(BrokerName::Zerodha, t0()).await.unwrap();
-    assert_eq!(first.access_token, "at-zerodha");
+    assert_eq!(first.access_token.expose_secret(), "at-zerodha");
     assert_eq!(flow.calls(), 1);
 
     // Second call is served from the cache: no extra login.
     let second = manager.session(BrokerName::Zerodha, t0()).await.unwrap();
-    assert_eq!(second.access_token, "at-zerodha");
+    assert_eq!(second.access_token.expose_secret(), "at-zerodha");
     assert_eq!(flow.calls(), 1);
 
     // Expiry forces a fresh login.
@@ -188,7 +189,7 @@ async fn force_refresh_ignores_cached_session() {
         .force_refresh(BrokerName::Zerodha, t0())
         .await
         .unwrap();
-    assert_eq!(fresh.access_token, "at-zerodha");
+    assert_eq!(fresh.access_token.expose_secret(), "at-zerodha");
     assert_eq!(flow.calls(), 2, "force_refresh re-mints even when cached");
 }
 

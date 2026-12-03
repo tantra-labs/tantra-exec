@@ -100,8 +100,11 @@ async fn zerodha_flow_mints_tokens_with_exact_checksum() {
     let flow = ZerodhaHeadlessLogin::new(http.clone() as Arc<dyn AuthHttpClient>);
     let tokens = flow.login(&creds(), now()).await.unwrap();
 
-    assert_eq!(tokens.access_token, "at-42");
-    assert_eq!(tokens.refresh_token.as_deref(), Some("rf-42"));
+    assert_eq!(tokens.access_token.expose_secret(), "at-42");
+    assert_eq!(
+        tokens.refresh_token.as_ref().map(|t| t.expose_secret()),
+        Some("rf-42")
+    );
     assert_eq!(tokens.issued_at, now());
     assert!(tokens.expires_at > now());
 
@@ -179,8 +182,11 @@ async fn upstox_flow_exchanges_totp_code_for_oauth_tokens() {
     let flow = UpstoxOauthLogin::new(http.clone() as Arc<dyn AuthHttpClient>);
     let tokens = flow.login(&creds(), now()).await.unwrap();
 
-    assert_eq!(tokens.access_token, "upx-at");
-    assert_eq!(tokens.refresh_token.as_deref(), Some("upx-rf"));
+    assert_eq!(tokens.access_token.expose_secret(), "upx-at");
+    assert_eq!(
+        tokens.refresh_token.as_ref().map(|t| t.expose_secret()),
+        Some("upx-rf")
+    );
     assert_eq!(
         (tokens.expires_at - now()).num_seconds(),
         86_400,
@@ -255,9 +261,15 @@ async fn angelone_flow_hashes_password_and_keeps_feed_token() {
     let flow = AngelOneSmartLogin::new(http.clone() as Arc<dyn AuthHttpClient>);
     let tokens = flow.login(&creds(), now()).await.unwrap();
 
-    assert_eq!(tokens.access_token, "jwt-9");
-    assert_eq!(tokens.refresh_token.as_deref(), Some("rf-9"));
-    assert_eq!(tokens.feed_token.as_deref(), Some("feed-9"));
+    assert_eq!(tokens.access_token.expose_secret(), "jwt-9");
+    assert_eq!(
+        tokens.refresh_token.as_ref().map(|t| t.expose_secret()),
+        Some("rf-9")
+    );
+    assert_eq!(
+        tokens.feed_token.as_ref().map(|t| t.expose_secret()),
+        Some("feed-9")
+    );
 
     let sent = http.sent().await;
     assert_eq!(sent.len(), 1);
@@ -307,7 +319,7 @@ async fn angelone_status_false_is_a_protocol_error_with_code() {
 #[tokio::test]
 async fn angelone_requires_password() {
     let c = BrokerCredentials {
-        password: String::new(),
+        password: Default::default(),
         ..creds()
     };
     let flow = AngelOneSmartLogin::new(Arc::new(MockHttp::with_bodies(vec![])));

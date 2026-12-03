@@ -53,7 +53,7 @@ pub struct ZerodhaExecutor {
     /// Zerodha API key
     pub api_key: String,
     /// User session access token
-    pub access_token: String,
+    pub access_token: tantra_core::SecretString,
     /// Base URL (configurable for testing)
     pub base_url: String,
     /// Default product used when an order carries no explicit taxonomy choice
@@ -81,7 +81,7 @@ impl ZerodhaExecutor {
     ) -> Self {
         Self {
             api_key: api_key.into(),
-            access_token: access_token.into(),
+            access_token: tantra_core::SecretString::new(access_token),
             base_url: base_url.into(),
             product: ProductType::CncDelivery,
             client: reqwest::Client::builder()
@@ -115,7 +115,11 @@ impl ZerodhaExecutor {
     fn auth_headers(&self) -> Result<HeaderMap, BrokerError> {
         let mut headers = HeaderMap::new();
         headers.insert("X-Kite-Version", HeaderValue::from_static("3"));
-        let auth_str = format!("token {}:{}", self.api_key, self.access_token);
+        let auth_str = format!(
+            "token {}:{}",
+            self.api_key,
+            self.access_token.expose_secret()
+        );
         let auth_val = HeaderValue::from_str(&auth_str)
             .map_err(|e| BrokerError::Auth(format!("invalid auth header: {e}")))?;
         headers.insert(reqwest::header::AUTHORIZATION, auth_val);

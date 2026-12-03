@@ -432,7 +432,7 @@ impl ExecutionStream for UpstoxOrderStream {
 #[derive(Debug, Clone)]
 pub struct FeedConnectConfig {
     /// Signed-in JWT token (Authorization: Bearer …) on the handshake.
-    pub access_token: String,
+    pub access_token: tantra_core::SecretString,
     /// Max redirect hops for the dedicated-feed-host handshake redirect.
     pub max_redirect_hops: u32,
     /// Max reconnect attempts per epoch.
@@ -449,7 +449,7 @@ impl FeedConnectConfig {
     /// Config with production defaults for the given access token.
     pub fn new(access_token: impl Into<String>) -> Self {
         Self {
-            access_token: access_token.into(),
+            access_token: tantra_core::SecretString::new(access_token),
             max_redirect_hops: 3,
             max_attempts: 8,
             backoff: Duration::from_secs(2),
@@ -491,7 +491,7 @@ pub async fn spawn_order_updates_with(
                     })?;
                     request.headers_mut().insert(
                         WS_AUTH,
-                        format!("Bearer {}", config.access_token)
+                        format!("Bearer {}", config.access_token.expose_secret())
                             .parse()
                             .map_err(|e| {
                                 BrokerError::Auth(format!("upstox feed auth header: {e}"))

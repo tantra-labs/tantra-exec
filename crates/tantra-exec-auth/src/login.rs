@@ -364,7 +364,11 @@ impl LoginFlow for ZerodhaHeadlessLogin {
         let request_token = require_str(broker, &data_part(broker, &reply)?, &["request_token"])?;
 
         // Step 3: official Connect session exchange (checksum over the secret).
-        let checksum = Self::checksum(&creds.api_key, &request_token, &creds.api_secret);
+        let checksum = Self::checksum(
+            &creds.api_key,
+            &request_token,
+            creds.api_secret.expose_secret(),
+        );
         let reply = self
             .http
             .execute(AuthHttpRequest {
@@ -385,8 +389,8 @@ impl LoginFlow for ZerodhaHeadlessLogin {
         let refresh_token = optional_str(&data, &["refresh_token"]);
 
         Ok(SessionTokens {
-            access_token,
-            refresh_token,
+            access_token: access_token.into(),
+            refresh_token: refresh_token.map(Into::into),
             feed_token: None,
             issued_at: now,
             expires_at: now + Duration::hours(23),
@@ -506,7 +510,7 @@ impl LoginFlow for UpstoxOauthLogin {
                 json: Some(serde_json::json!({
                     "code": code,
                     "client_id": creds.api_key,
-                    "client_secret": creds.api_secret,
+                    "client_secret": creds.api_secret.expose_secret(),
                     "redirect_uri": creds.redirect_uri.clone(),
                     "grant_type": "authorization_code",
                 })),
@@ -519,8 +523,8 @@ impl LoginFlow for UpstoxOauthLogin {
         let ttl_secs = expires_secs(&data, &["expires_in"]).unwrap_or(86_400);
 
         Ok(SessionTokens {
-            access_token,
-            refresh_token,
+            access_token: access_token.into(),
+            refresh_token: refresh_token.map(Into::into),
             feed_token: None,
             issued_at: now,
             expires_at: now + Duration::seconds(ttl_secs as i64),
@@ -608,7 +612,7 @@ impl LoginFlow for AngelOneSmartLogin {
             return Err(missing_cred(broker, "password"));
         }
         let totp_code = creds.totp_code_at(now.timestamp() as u64)?;
-        let password_b64 = crypto::angelone_password_b64(&creds.password)?;
+        let password_b64 = crypto::angelone_password_b64(creds.password.expose_secret())?;
 
         let headers = Self::headers(creds)?;
         let reply = self
@@ -668,9 +672,9 @@ impl LoginFlow for AngelOneSmartLogin {
         let expiry = crate::tokens::next_ist_run(now, 3, 30);
 
         Ok(SessionTokens {
-            access_token,
-            refresh_token,
-            feed_token,
+            access_token: access_token.into(),
+            refresh_token: refresh_token.map(Into::into),
+            feed_token: feed_token.map(Into::into),
             issued_at: now,
             expires_at: expiry,
         })

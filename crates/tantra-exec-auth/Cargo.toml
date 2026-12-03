@@ -15,6 +15,8 @@ keyring = ["dep:keyring"]
 # RFC 6238 TOTP is implemented from scratch (SHA-1/SHA-256/HMAC/Base32
 # hand-rolled) to keep the headless authentication core dependency-free.
 async-trait.workspace = true
+tantra-core.workspace = true
+zeroize.workspace = true
 chrono.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
@@ -35,5 +37,6 @@ keyring = { version = "4", optional = true }
 
 [dev-dependencies]
 proptest = "1"
+static_assertions = "1.1"
 # Paused-time scheduler tests (tokio::time::advance).
 tokio = { workspace = true, features = ["test-util"] }

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, NaiveTime, TimeZone, Utc};
+use tantra_core::SecretString;
 use tokio::sync::Mutex;
 
 use crate::credentials::{BrokerName, CredentialStore};
@@ -17,11 +18,11 @@ use crate::login::LoginFlow;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionTokens {
     /// Bearer/API access token for REST + stream calls.
-    pub access_token: String,
+    pub access_token: SecretString,
     /// Refresh token where the broker issues one.
-    pub refresh_token: Option<String>,
+    pub refresh_token: Option<SecretString>,
     /// Market-data feed token (Angel One).
-    pub feed_token: Option<String>,
+    pub feed_token: Option<SecretString>,
     /// When the tokens were minted.
     pub issued_at: DateTime<Utc>,
     /// When the access token expires.

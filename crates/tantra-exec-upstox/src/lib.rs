@@ -44,7 +44,7 @@ pub struct UpstoxExecutor {
     /// Upstox API key
     pub api_key: String,
     /// OAuth Bearer access token
-    pub access_token: String,
+    pub access_token: tantra_core::SecretString,
     /// Base URL (configurable for testing)
     pub base_url: String,
     /// Default product used when an order carries no explicit taxonomy choice
@@ -72,7 +72,7 @@ impl UpstoxExecutor {
     ) -> Self {
         Self {
             api_key: api_key.into(),
-            access_token: access_token.into(),
+            access_token: tantra_core::SecretString::new(access_token),
             base_url: base_url.into(),
             product: ProductType::CncDelivery,
             client: reqwest::Client::builder()
@@ -105,8 +105,9 @@ impl UpstoxExecutor {
     fn auth_headers(&self) -> Result<HeaderMap, BrokerError> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let auth_val = HeaderValue::from_str(&format!("Bearer {}", self.access_token))
-            .map_err(|e| BrokerError::Auth(format!("invalid token format: {e}")))?;
+        let auth_val =
+            HeaderValue::from_str(&format!("Bearer {}", self.access_token.expose_secret()))
+                .map_err(|e| BrokerError::Auth(format!("invalid token format: {e}")))?;
         headers.insert(AUTHORIZATION, auth_val);
         Ok(headers)
     }

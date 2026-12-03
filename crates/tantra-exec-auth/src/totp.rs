@@ -52,10 +52,19 @@ impl Default for TotpConfig {
 }
 
 /// A TOTP generator for one Base32-encoded secret.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Totp {
-    key: Vec<u8>,
+    key: zeroize::Zeroizing<Vec<u8>>,
     config: TotpConfig,
+}
+
+impl std::fmt::Debug for Totp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Totp")
+            .field("key", &"[REDACTED]")
+            .field("config", &self.config)
+            .finish()
+    }
 }
 
 impl Totp {
@@ -68,7 +77,7 @@ impl Totp {
             return Err(AuthError::Totp("empty TOTP seed".into()));
         }
         Ok(Self {
-            key,
+            key: zeroize::Zeroizing::new(key),
             config: TotpConfig::default(),
         })
     }

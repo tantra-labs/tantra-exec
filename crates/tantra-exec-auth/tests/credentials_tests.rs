@@ -80,8 +80,8 @@ async fn env_store_loads_full_credential_set() {
         .expect("credentials configured");
     assert_eq!(creds.api_key, "kite-key-771");
     assert_eq!(creds.user_id, "ZQ5551");
-    assert_eq!(creds.totp_seed, "GEZDGNBVGY3TQOJQ");
-    assert_eq!(creds.tpin, "070164");
+    assert_eq!(creds.totp_seed.expose_secret(), "GEZDGNBVGY3TQOJQ");
+    assert_eq!(creds.tpin.expose_secret(), "070164");
 
     remove_var("HONBA_ZERODHA_API_KEY");
     remove_var("HONBA_ZERODHA_API_SECRET");
