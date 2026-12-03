@@ -228,7 +228,8 @@ impl SessionStore for EncryptedFileSessionStore {
             .await
             .map_err(|e| io_err("create dir failed", &e))?;
         let path = self.path(broker);
-        let tmp = path.with_extension("session.tmp");
+        // Unique tmp name so concurrent saves for one broker never interleave writes.
+        let tmp = path.with_extension(format!("session.{}.tmp", uuid::Uuid::new_v4().simple()));
         let mut options = tokio::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
