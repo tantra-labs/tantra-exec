@@ -18,6 +18,7 @@ Per workspace rule `.agents/rules/gap-tracking.md`:
 | [0014](0014-paper-span-margin-model.md) | Paper exchange has no SPAN/exposure margin model: basket margin refuses short-opening legs | medium — follow-up to plan `0005` | open |
 | [0015](0015-broker-mapping-missing-values-as-zero.md) | Broker mappings turn missing prices/quantities into `Price::ZERO` / `Quantity::ZERO` (zerodha, upstox, angelone) | high — root gap 0012 follow-up | open |
 | [0016](0016-vault-secret-manager-credential-store.md) | No Vault / cloud secret-manager `CredentialStore` (env `_FILE`, file and encrypted session stores exist) | low — split from 0012 | open |
+| [0017](0017-slicer-freeze-catalog-duplicates-risk-gate.md) | Slicer `FreezeLimitCatalog` duplicates the risk gate's `freeze_limits` | medium — root gap 0013 leftover | open |
 
 ## Closed Gaps
 
