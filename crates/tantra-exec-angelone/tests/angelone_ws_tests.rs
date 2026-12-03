@@ -362,3 +362,19 @@ async fn complete_drops_delta_tracker_so_replay_reemits_same_fill_id() {
     }
     assert_eq!(ids[0], ids[1]);
 }
+
+#[tokio::test]
+async fn fill_without_any_price_is_dropped_not_zero_priced() {
+    let (tx, mut stream) = stream();
+    let mut v: serde_json::Value =
+        serde_json::from_str(&fill_frame("110000001", "complete", "25")).expect("json");
+    v["averageprice"] = serde_json::json!("0");
+    v["price"] = serde_json::json!("0");
+    tx.send(v.to_string()).unwrap();
+    drop(tx);
+    let next = stream.next_event().await;
+    assert!(
+        !matches!(next, Ok(BrokerExecutionEvent::Fill(_))),
+        "fill with no price must not be fabricated: {next:?}"
+    );
+}

@@ -189,6 +189,15 @@ fn instrument_from_json(row: &Value) -> Result<InstrumentId, BrokerError> {
     Ok(instrument)
 }
 
+fn row_quantity(row: &Value, field: &str) -> Result<Quantity, BrokerError> {
+    row.get(field)
+        .and_then(wire::quantity_from_json)
+        .ok_or_else(|| {
+            let order_id = row.get("orderid").and_then(Value::as_str).unwrap_or("?");
+            BrokerError::Transport(format!("angelone order row {order_id} missing {field}"))
+        })
+}
+
 /// Decode one order-book record into an [`OrderSnapshot`].
 fn parse_order_snapshot(row: &Value) -> Result<OrderSnapshot, BrokerError> {
     let raw_tag = row
@@ -228,15 +237,9 @@ fn parse_order_snapshot(row: &Value) -> Result<OrderSnapshot, BrokerError> {
                 .unwrap_or_default(),
             row.get("price").cloned(),
             row.get("triggerprice").cloned(),
-        ),
-        quantity: row
-            .get("quantity")
-            .and_then(wire::quantity_from_json)
-            .unwrap_or(Quantity::ZERO),
-        filled_quantity: row
-            .get("filledquantity")
-            .and_then(wire::quantity_from_json)
-            .unwrap_or(Quantity::ZERO),
+        )?,
+        quantity: row_quantity(row, "quantity")?,
+        filled_quantity: row_quantity(row, "filledquantity")?,
         price: row.get("price").and_then(wire::price_from_json),
         trigger_price: row.get("triggerprice").and_then(wire::price_from_json),
         status: mapping::order_status(
@@ -578,8 +581,36 @@ impl BrokerExecutor for AngelOneExecutor {
             .into_iter()
             .find(|snapshot| snapshot.order_id == order_id)
             .ok_or_else(|| BrokerError::OrderNotFound(order_id.to_string()))?;
-        let price = new_price.unwrap_or(current.price.unwrap_or(Price::ZERO));
-        let trigger = current.trigger_price.unwrap_or(Price::ZERO);
+        let price = match new_price.or(current.price) {
+            Some(p) => p,
+            // A genuine zero price is only valid for MARKET orders.
+            None if matches!(
+                current.order_type,
+                OrderType::Market | OrderType::StopLoss(_)
+            ) =>
+            {
+                Price::ZERO
+            }
+            None => {
+                return Err(BrokerError::InvalidRequest(format!(
+                    "angelone order {order_id} has no price to modify"
+                )));
+            }
+        };
+        let trigger = match current.trigger_price {
+            Some(t) => t,
+            None if matches!(
+                current.order_type,
+                OrderType::StopLoss(_) | OrderType::StopLimit { .. }
+            ) =>
+            {
+                return Err(BrokerError::InvalidRequest(format!(
+                    "angelone order {order_id} has no trigger price to modify"
+                )));
+            }
+            // Non-trigger types carry the "0" wire convention for triggerprice.
+            None => Price::ZERO,
+        };
         let quantity = new_quantity.unwrap_or(current.quantity);
         let product = current.product.unwrap_or(self.default_product);
         let symboltoken = current
@@ -642,10 +673,25 @@ impl BrokerExecutor for AngelOneExecutor {
         rows.iter()
             .map(|row| {
                 let instrument = instrument_from_json(row)?;
+                let sym = row
+                    .get("tradingsymbol")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
                 let quantity = row
                     .get("quantity")
                     .and_then(wire::decimal_from_json)
-                    .unwrap_or(rust_decimal::Decimal::ZERO);
+                    .ok_or_else(|| {
+                        BrokerError::Transport(format!("angelone position {sym} missing quantity"))
+                    })?;
+                let abs_quantity = Quantity::try_new(quantity.abs()).map_err(|e| {
+                    BrokerError::Transport(format!("angelone position {sym} invalid quantity: {e}"))
+                })?;
+                let average_price = row
+                    .get("avgprice")
+                    .and_then(wire::price_from_json)
+                    .ok_or_else(|| {
+                        BrokerError::Transport(format!("angelone position {sym} missing avgprice"))
+                    })?;
                 let side = if quantity.is_sign_negative() {
                     PositionSide::Short
                 } else if quantity.is_zero() {
@@ -661,11 +707,8 @@ impl BrokerExecutor for AngelOneExecutor {
                         .and_then(ProductType::from_angelone)
                         .unwrap_or(ProductType::CncDelivery),
                     side,
-                    quantity: Quantity::try_new(quantity.abs()).unwrap_or(Quantity::ZERO),
-                    average_price: row
-                        .get("avgprice")
-                        .and_then(wire::price_from_json)
-                        .unwrap_or(Price::ZERO),
+                    quantity: abs_quantity,
+                    average_price,
                     realized_pnl: Some(Money::inr(
                         row.get("realised")
                             .and_then(wire::decimal_from_json)

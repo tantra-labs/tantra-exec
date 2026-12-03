@@ -533,3 +533,120 @@ async fn get_order_status_finds_order_and_reports_missing() {
 fn default_base_url_is_documented_gateway() {
     assert_eq!(DEFAULT_BASE_URL, "https://apiconnect.angelone.in");
 }
+
+const ORDER_BOOK_PATH: &str = "/rest/secure/angelbroking/order/v1/getOrderBook";
+const POSITION_PATH: &str = "/rest/secure/angelbroking/order/v1/getPosition";
+
+async fn book_with(row: serde_json::Value) -> Result<(), BrokerError> {
+    let app = Router::new().route(
+        ORDER_BOOK_PATH,
+        axum::routing::get(move || {
+            let row = row.clone();
+            async move { axum::response::Json(envelope(serde_json::json!([row]))) }
+        }),
+    );
+    let base_url = serve(app).await;
+    executor(&base_url).fetch_order_book().await.map(|_| ())
+}
+
+fn order_row(overrides: serde_json::Value) -> serde_json::Value {
+    let mut row = serde_json::json!({
+        "orderid": "1", "tradingsymbol": "RELIANCE", "symboltoken": "2885",
+        "exchange": "NSE", "transactiontype": "BUY", "ordertype": "MARKET",
+        "producttype": "DELIVERY", "quantity": "25", "filledquantity": "0",
+        "status": "open"
+    });
+    if let (Some(base), Some(extra)) = (row.as_object_mut(), overrides.as_object()) {
+        for (k, v) in extra {
+            if v.is_null() {
+                base.remove(k);
+            } else {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    row
+}
+
+#[tokio::test]
+async fn order_book_missing_quantity_or_limit_price_is_error() {
+    assert!(book_with(order_row(serde_json::json!({}))).await.is_ok());
+    assert!(
+        book_with(order_row(serde_json::json!({"quantity": null})))
+            .await
+            .is_err()
+    );
+    assert!(
+        book_with(order_row(serde_json::json!({"filledquantity": null})))
+            .await
+            .is_err()
+    );
+    assert!(
+        book_with(order_row(serde_json::json!({"ordertype": "LIMIT"})))
+            .await
+            .is_err()
+    );
+    assert!(
+        book_with(order_row(
+            serde_json::json!({"ordertype": "STOPLOSS_MARKET"})
+        ))
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn modify_limit_order_lacking_price_is_error() {
+    let app = Router::new().route(
+        ORDER_BOOK_PATH,
+        axum::routing::get(|| async {
+            axum::response::Json(envelope(serde_json::json!([order_row(
+                serde_json::json!({"ordertype": "LIMIT"})
+            )])))
+        }),
+    );
+    let base_url = serve(app).await;
+    let r = executor(&base_url)
+        .modify_order("1", None, Some(Quantity::from_u64(5)))
+        .await;
+    assert!(r.is_err());
+}
+
+async fn positions_with(
+    row: serde_json::Value,
+) -> Result<Vec<tantra_exec_core::BrokerPosition>, BrokerError> {
+    let app = Router::new().route(
+        POSITION_PATH,
+        axum::routing::get(move || {
+            let row = row.clone();
+            async move { axum::response::Json(envelope(serde_json::json!([row]))) }
+        }),
+    );
+    let base_url = serve(app).await;
+    executor(&base_url).fetch_positions().await
+}
+
+#[tokio::test]
+async fn position_missing_avgprice_or_quantity_is_error() {
+    let base = serde_json::json!({
+        "tradingsymbol": "RELIANCE", "symboltoken": "2885", "exchange": "NSE",
+        "producttype": "DELIVERY", "quantity": "2", "avgprice": "1.00"
+    });
+    assert!(positions_with(base.clone()).await.is_ok());
+    for field in ["avgprice", "quantity"] {
+        let mut row = base.clone();
+        row.as_object_mut().unwrap().remove(field);
+        assert!(positions_with(row).await.is_err(), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn flat_position_with_explicit_zero_quantity_is_valid() {
+    let ok = positions_with(serde_json::json!({
+        "tradingsymbol": "RELIANCE", "symboltoken": "2885", "exchange": "NSE",
+        "producttype": "DELIVERY", "quantity": "0", "avgprice": "0"
+    }))
+    .await
+    .expect("flat position");
+    assert_eq!(ok[0].side, PositionSide::Flat);
+}

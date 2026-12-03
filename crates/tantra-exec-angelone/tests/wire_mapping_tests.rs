@@ -49,14 +49,14 @@ fn exchange_tokens() {
 
 #[test]
 fn order_type_tokens_with_exact_prices() {
-    let limit = mapping::order_type("LIMIT", Some(serde_json::json!("1450.50")), None);
+    let limit = mapping::order_type("LIMIT", Some(serde_json::json!("1450.50")), None).unwrap();
     assert_eq!(
         limit,
         OrderType::Limit(Price::from_rupees("1450.50").unwrap())
     );
 
     let stop_market =
-        mapping::order_type("STOPLOSS_MARKET", None, Some(serde_json::json!("1440.25")));
+        mapping::order_type("STOPLOSS_MARKET", None, Some(serde_json::json!("1440.25"))).unwrap();
     assert_eq!(
         stop_market,
         OrderType::StopLoss(Price::from_rupees("1440.25").unwrap())
@@ -66,7 +66,8 @@ fn order_type_tokens_with_exact_prices() {
         "STOPLOSS_LIMIT",
         Some(serde_json::json!("1451.00")),
         Some(serde_json::json!("1440.25")),
-    );
+    )
+    .unwrap();
     assert_eq!(
         stop_limit,
         OrderType::StopLimit {
@@ -75,8 +76,30 @@ fn order_type_tokens_with_exact_prices() {
         }
     );
 
-    assert_eq!(mapping::order_type("MARKET", None, None), OrderType::Market);
-    assert_eq!(mapping::order_type("BOGUS", None, None), OrderType::Market);
+    assert_eq!(
+        mapping::order_type("MARKET", None, None).unwrap(),
+        OrderType::Market
+    );
+    assert_eq!(
+        mapping::order_type("BOGUS", None, None).unwrap(),
+        OrderType::Market
+    );
+}
+
+#[test]
+fn order_type_never_fabricates_missing_prices() {
+    assert!(mapping::order_type("LIMIT", None, None).is_err());
+    assert!(mapping::order_type("STOPLOSS_MARKET", Some(serde_json::json!("1.0")), None).is_err());
+    assert!(mapping::order_type("STOPLOSS_LIMIT", Some(serde_json::json!("1.0")), None).is_err());
+    assert_eq!(
+        mapping::order_type(
+            "MARKET",
+            Some(serde_json::json!(0)),
+            Some(serde_json::json!(0))
+        )
+        .unwrap(),
+        OrderType::Market
+    );
 }
 
 #[test]

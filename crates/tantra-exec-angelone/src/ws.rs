@@ -148,21 +148,19 @@ fn feed_timestamp(update: &AngelOneFeedUpdate) -> DateTime<Utc> {
     parsed.unwrap_or_else(Utc::now)
 }
 
-fn feed_fill_price(update: &AngelOneFeedUpdate) -> Price {
+fn feed_fill_price(update: &AngelOneFeedUpdate) -> Option<Price> {
     let average = update
         .average_price
         .as_ref()
         .and_then(wire::price_from_json)
         .filter(|p| !p.value().is_zero());
-    if let Some(price) = average {
-        return price;
-    }
-    update
-        .price
-        .as_ref()
-        .and_then(wire::price_from_json)
-        .filter(|p| !p.value().is_zero())
-        .unwrap_or(Price::ZERO)
+    average.or_else(|| {
+        update
+            .price
+            .as_ref()
+            .and_then(wire::price_from_json)
+            .filter(|p| !p.value().is_zero())
+    })
 }
 
 /// Angel One order-feed [`ExecutionStream`].
@@ -309,13 +307,17 @@ impl AngelOneOrderStream {
                 if status == "COMPLETE" {
                     self.forget_order(&order_id);
                 }
+                let Some(price) = feed_fill_price(&update) else {
+                    tracing::warn!(order_id = %order_id, "feed fill has no average or limit price; dropping malformed update");
+                    return None;
+                };
                 Some(BrokerExecutionEvent::Fill(FillReport {
                     fill_id: format!("{order_id}:{filled}"),
                     order_id,
                     client_order_id: client_order_id.into(),
                     instrument: feed_instrument(&update)?,
                     side: feed_side(&update),
-                    price: feed_fill_price(&update),
+                    price,
                     quantity: Quantity::from_u64(filled - previous),
                     algo_id: update.order_tag.clone().unwrap_or_default().into(),
                     timestamp: feed_timestamp(&update),
