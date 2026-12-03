@@ -66,23 +66,43 @@ fn order_type_maps_shapes_and_prices() {
     let trigger = Price::from_rupees("1545.50").unwrap();
 
     assert_eq!(
-        mapping::order_type("LIMIT", Some(json!("1550.00")), None),
+        mapping::order_type("LIMIT", Some(json!("1550.00")), None).unwrap(),
         OrderType::Limit(price)
     );
     assert_eq!(
-        mapping::order_type("SL-M", None, Some(json!("1545.50"))),
+        mapping::order_type("SL-M", None, Some(json!("1545.50"))).unwrap(),
         OrderType::StopLoss(trigger)
     );
     assert_eq!(
-        mapping::order_type("SL", Some(json!("1550.00")), Some(json!("1545.50"))),
+        mapping::order_type("SL", Some(json!("1550.00")), Some(json!("1545.50"))).unwrap(),
         OrderType::StopLimit {
             trigger,
             limit: price
         }
     );
-    assert_eq!(mapping::order_type("MARKET", None, None), OrderType::Market);
+    assert_eq!(
+        mapping::order_type("MARKET", None, None).unwrap(),
+        OrderType::Market
+    );
+    // Kite sends a genuine wire price of 0 for MARKET orders.
+    assert_eq!(
+        mapping::order_type("MARKET", Some(json!(0)), Some(json!(0))).unwrap(),
+        OrderType::Market
+    );
     // Unmapped Kite varieties (CO, BO, meta) default to market.
-    assert_eq!(mapping::order_type("CO", None, None), OrderType::Market);
+    assert_eq!(
+        mapping::order_type("CO", None, None).unwrap(),
+        OrderType::Market
+    );
+}
+
+#[test]
+fn order_type_never_fabricates_missing_prices() {
+    assert!(mapping::order_type("LIMIT", None, None).is_err());
+    assert!(mapping::order_type("LIMIT", Some(json!("junk")), None).is_err());
+    assert!(mapping::order_type("SL-M", Some(json!("1550.00")), None).is_err());
+    assert!(mapping::order_type("SL", Some(json!("1550.00")), None).is_err());
+    assert!(mapping::order_type("SL", None, Some(json!("1545.50"))).is_err());
 }
 
 #[test]

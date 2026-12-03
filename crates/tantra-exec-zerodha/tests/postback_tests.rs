@@ -397,3 +397,23 @@ fn complete_drops_delta_tracker_and_correlation_entry() {
         other => panic!("expected fills, got {other:?}"),
     }
 }
+
+#[test]
+fn fill_without_average_or_limit_price_is_not_fabricated() {
+    let secret = "SECRET";
+    let mut fills = HashMap::new();
+    let mut frame = sample_postback(
+        "UPDATE",
+        25,
+        postback_checksum(secret, "220303000308932", "2022-03-03 09:24:25"),
+    );
+    frame["average_price"] = json!(0);
+    frame["price"] = json!(0);
+    let events = decode_postback_payload(&frame, secret, &mut fills, None).expect("events");
+    assert!(
+        events
+            .iter()
+            .all(|e| !matches!(e, BrokerExecutionEvent::Fill(_))),
+        "no fill may carry a fabricated zero price"
+    );
+}

@@ -12,8 +12,8 @@
 
 use serde_json::Value;
 use tantra_core::{Exchange, OrderSide, OrderStatus, OrderType, Price};
-use tantra_exec_core::wire;
 use tantra_exec_core::wiring::{BrokerEnumMap, OrderTypeKind};
+use tantra_exec_core::{BrokerError, wire};
 
 /// Kite Connect order-status tokens → canonical [`OrderStatus`].
 ///
@@ -80,17 +80,39 @@ pub const KITE_ORDER_TYPE: BrokerEnumMap<OrderTypeKind> = BrokerEnumMap::new(&[
 ///
 /// Unmapped Kite varieties (CO/BO/meta) default to [`OrderType::Market`],
 /// matching the previous match-chain behavior.
-pub fn order_type(order_type: &str, price: Option<Value>, trigger: Option<Value>) -> OrderType {
-    let price = price
-        .and_then(|v| wire::price_from_json(&v))
-        .unwrap_or(Price::ZERO);
-    let trigger = trigger
-        .and_then(|v| wire::price_from_json(&v))
-        .unwrap_or(Price::ZERO);
-    KITE_ORDER_TYPE
+///
+/// Never fabricates prices: LIMIT requires `price`, SL-M requires `trigger`,
+/// SL requires both; a missing/unparseable required value is an error.
+/// MARKET ignores both (Kite sends a genuine wire `0` price for MARKET).
+pub fn order_type(
+    order_type: &str,
+    price: Option<Value>,
+    trigger: Option<Value>,
+) -> Result<OrderType, BrokerError> {
+    let price = price.and_then(|v| wire::price_from_json(&v));
+    let trigger = trigger.and_then(|v| wire::price_from_json(&v));
+    let kind = KITE_ORDER_TYPE
         .get(order_type)
-        .unwrap_or(OrderTypeKind::Market)
-        .into_order_type(price, trigger)
+        .unwrap_or(OrderTypeKind::Market);
+    let missing = |field: &str| {
+        BrokerError::Transport(format!(
+            "zerodha order payload missing {field} for {order_type}"
+        ))
+    };
+    let (price, trigger) = match kind {
+        // Genuine wire zeros for MARKET are irrelevant to the order shape.
+        OrderTypeKind::Market => (Price::ZERO, Price::ZERO),
+        OrderTypeKind::Limit => (price.ok_or_else(|| missing("price"))?, Price::ZERO),
+        OrderTypeKind::StopLoss => (
+            Price::ZERO,
+            trigger.ok_or_else(|| missing("trigger_price"))?,
+        ),
+        OrderTypeKind::StopLimit => (
+            price.ok_or_else(|| missing("price"))?,
+            trigger.ok_or_else(|| missing("trigger_price"))?,
+        ),
+    };
+    Ok(kind.into_order_type(price, trigger))
 }
 
 /// Kite Ticker order-update statuses that translate to a canonical status.

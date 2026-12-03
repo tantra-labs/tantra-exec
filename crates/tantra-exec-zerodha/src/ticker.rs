@@ -155,21 +155,19 @@ fn ticker_timestamp(update: &KiteTickerOrderUpdate) -> chrono::DateTime<Utc> {
     .unwrap_or_else(Utc::now)
 }
 
-fn ticker_price_of(update: &KiteTickerOrderUpdate) -> Price {
+fn ticker_price_of(update: &KiteTickerOrderUpdate) -> Option<Price> {
     let avg = update
         .average_price
         .as_ref()
         .and_then(wire::price_from_json)
         .filter(|p| !p.value().is_zero());
-    if let Some(p) = avg {
-        return p;
-    }
-    update
-        .price
-        .as_ref()
-        .and_then(wire::price_from_json)
-        .filter(|p| !p.value().is_zero())
-        .unwrap_or(Price::ZERO)
+    avg.or_else(|| {
+        update
+            .price
+            .as_ref()
+            .and_then(wire::price_from_json)
+            .filter(|p| !p.value().is_zero())
+    })
 }
 
 /// Kite Ticker order-feed [`ExecutionStream`].
@@ -318,13 +316,17 @@ impl KiteTickerOrderStream {
                 if status_upper == "COMPLETE" {
                     self.forget_order(&update.order_id);
                 }
+                let Some(price) = ticker_price_of(&update) else {
+                    tracing::warn!(order_id = %update.order_id, "ticker fill has no average or limit price; dropping malformed update");
+                    return None;
+                };
                 Some(BrokerExecutionEvent::Fill(FillReport {
                     fill_id: format!("{}:{filled}", update.order_id),
                     order_id: update.order_id.clone(),
                     client_order_id: client_order_id.into(),
                     instrument: ticker_instrument(&update)?,
                     side: ticker_side(&update),
-                    price: ticker_price_of(&update),
+                    price,
                     quantity: Quantity::from_u64(filled - prev),
                     algo_id: update.tag.clone().unwrap_or_default().into(),
                     timestamp: ticker_timestamp(&update),

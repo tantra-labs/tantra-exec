@@ -470,11 +470,21 @@ impl BrokerExecutor for ZerodhaExecutor {
                 let quantity = o
                     .quantity
                     .and_then(|v| wire::quantity_from_json(&v))
-                    .unwrap_or(Quantity::ZERO);
+                    .ok_or_else(|| {
+                        BrokerError::Transport(format!(
+                            "zerodha order {} missing quantity",
+                            o.order_id
+                        ))
+                    })?;
                 let filled = o
                     .filled_quantity
                     .and_then(|v| wire::quantity_from_json(&v))
-                    .unwrap_or(Quantity::ZERO);
+                    .ok_or_else(|| {
+                        BrokerError::Transport(format!(
+                            "zerodha order {} missing filled_quantity",
+                            o.order_id
+                        ))
+                    })?;
                 let client_order_id = o
                     .tag
                     .as_deref()
@@ -496,7 +506,7 @@ impl BrokerExecutor for ZerodhaExecutor {
                         &o.order_type,
                         o.price.clone(),
                         o.trigger_price.clone(),
-                    ),
+                    )?,
                     quantity,
                     filled_quantity: filled,
                     price: o.price.and_then(|v| wire::price_from_json(&v)),
@@ -524,10 +534,24 @@ impl BrokerExecutor for ZerodhaExecutor {
                         .map_err(|e| {
                             BrokerError::Transport(format!("invalid zerodha instrument: {e}"))
                         })?;
+                let sym = &p.tradingsymbol;
                 let qty = p
                     .quantity
                     .and_then(|v| wire::decimal_from_json(&v))
-                    .unwrap_or(Decimal::ZERO);
+                    .ok_or_else(|| {
+                        BrokerError::Transport(format!("zerodha position {sym} missing quantity"))
+                    })?;
+                let quantity = Quantity::try_new(qty.abs()).map_err(|e| {
+                    BrokerError::Transport(format!("zerodha position {sym} invalid quantity: {e}"))
+                })?;
+                let average_price = p
+                    .average_price
+                    .and_then(|v| wire::price_from_json(&v))
+                    .ok_or_else(|| {
+                        BrokerError::Transport(format!(
+                            "zerodha position {sym} missing average_price"
+                        ))
+                    })?;
                 let side = if qty.is_zero() {
                     PositionSide::Flat
                 } else if qty.is_sign_negative() {
@@ -539,11 +563,8 @@ impl BrokerExecutor for ZerodhaExecutor {
                     instrument,
                     product: kite_product_or_default(&p.product),
                     side,
-                    quantity: Quantity::try_new(qty.abs()).unwrap_or(Quantity::ZERO),
-                    average_price: p
-                        .average_price
-                        .and_then(|v| wire::price_from_json(&v))
-                        .unwrap_or(Price::ZERO),
+                    quantity,
+                    average_price,
                     realized_pnl: p
                         .pnl
                         .and_then(|v| wire::decimal_from_json(&v))

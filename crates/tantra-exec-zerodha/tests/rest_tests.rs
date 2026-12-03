@@ -305,6 +305,7 @@ async fn order_book_maps_statuses_types_and_ist_time() {
                         "product": "NRML",
                         "order_type": "SL-M",
                         "quantity": 1,
+                        "filled_quantity": 0,
                         "trigger_price": 51200
                     }
                 ]
@@ -514,4 +515,44 @@ async fn non_json_gateway_body_is_transport_error() {
 #[allow(dead_code)]
 fn _assert_value_crate(v: Value) -> Value {
     v
+}
+
+async fn positions_with(net: Value) -> Result<Vec<tantra_exec_core::BrokerPosition>, BrokerError> {
+    let app = Router::new().route(
+        "/portfolio/positions",
+        get(move || {
+            let net = net.clone();
+            async move { Json(json!({"status": "success", "data": {"net": net, "day": []}})) }
+        })
+        .with_state(()),
+    );
+    let base = spawn_mock(app).await;
+    ZerodhaExecutor::with_base_url("k", "t", base)
+        .fetch_positions()
+        .await
+}
+
+#[tokio::test]
+async fn position_missing_average_price_or_quantity_is_error() {
+    let no_avg = positions_with(json!([
+        {"tradingsymbol": "SBIN", "exchange": "NSE", "product": "MIS", "quantity": 2}
+    ]))
+    .await;
+    assert!(no_avg.is_err());
+    let no_qty = positions_with(json!([
+        {"tradingsymbol": "SBIN", "exchange": "NSE", "product": "MIS", "average_price": 1}
+    ]))
+    .await;
+    assert!(no_qty.is_err());
+}
+
+#[tokio::test]
+async fn flat_position_with_explicit_zero_quantity_is_valid() {
+    let ok = positions_with(json!([
+        {"tradingsymbol": "SBIN", "exchange": "NSE", "product": "CNC",
+         "quantity": "0", "average_price": "0"}
+    ]))
+    .await
+    .expect("flat position");
+    assert_eq!(ok[0].side, PositionSide::Flat);
 }

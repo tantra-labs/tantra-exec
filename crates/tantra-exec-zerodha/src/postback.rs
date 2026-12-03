@@ -384,6 +384,10 @@ fn postback_to_event(
             if status == "COMPLETE" {
                 forget_correlation(&pb.order_id, correlation);
             }
+            let Some(price) = position_price(pb.average_price.as_ref(), pb.price.as_ref()) else {
+                tracing::warn!(order_id = %pb.order_id, "postback fill has no average or limit price; dropping malformed update");
+                return None;
+            };
             Some(BrokerExecutionEvent::Fill(FillReport {
                 fill_id: format!("{}:{filled}", pb.order_id),
                 order_id: pb.order_id.clone(),
@@ -394,7 +398,7 @@ fn postback_to_event(
                 )
                 .ok()?,
                 side: side_of(pb.transaction_type.as_deref()),
-                price: position_price(pb.average_price.as_ref(), pb.price.as_ref()),
+                price,
                 quantity: Quantity::from_u64(delta),
                 algo_id: pb.tag.clone().unwrap_or_default().into(),
                 timestamp,
@@ -476,17 +480,12 @@ fn side_of(transaction_type: Option<&str>) -> OrderSide {
 
 /// Fill price: average execution price when filled, else limit price when
 /// nonzero (market fills never quote an order price).
-fn position_price(average: Option<&Value>, limit: Option<&Value>) -> Price {
-    let avg = average.and_then(tantra_exec_core::wire::price_from_json);
-    if let Some(p) = avg {
-        if p.value().is_zero() {
-            return limit
-                .and_then(tantra_exec_core::wire::price_from_json)
-                .unwrap_or(Price::ZERO);
-        }
-        return p;
-    }
-    Price::ZERO
+fn position_price(average: Option<&Value>, limit: Option<&Value>) -> Option<Price> {
+    let nonzero = |v: Option<&Value>| {
+        v.and_then(tantra_exec_core::wire::price_from_json)
+            .filter(|p| !p.value().is_zero())
+    };
+    nonzero(average).or_else(|| nonzero(limit))
 }
 
 fn wire_time(timestamp: &str) -> chrono::DateTime<Utc> {

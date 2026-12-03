@@ -289,3 +289,21 @@ async fn complete_drops_delta_tracker_so_replay_reemits_same_fill_id() {
     }
     assert_eq!(ids[0], ids[1]);
 }
+
+#[tokio::test]
+async fn ticker_fill_without_any_price_is_dropped_not_zero_priced() {
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let mut stream = KiteTickerOrderStream::new(rx)
+        .with_correlation_store(store_with("220119000332528", uuid::Uuid::new_v4()), "acct");
+    let mut bad = update("UPDATE", 40);
+    bad["average_price"] = serde_json::json!(0);
+    bad["price"] = serde_json::json!(0);
+    tx.send(frame(serde_json::json!([bad]))).unwrap();
+    drop(tx);
+    // Stream closes with a transport error; no Fill is emitted before it.
+    let next = stream.next_event().await;
+    assert!(
+        !matches!(next, Ok(BrokerExecutionEvent::Fill(_))),
+        "fill with no price must not be fabricated: {next:?}"
+    );
+}
