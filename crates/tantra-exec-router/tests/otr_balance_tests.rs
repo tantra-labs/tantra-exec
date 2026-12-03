@@ -199,3 +199,11 @@ async fn fills_credit_the_owning_account_via_order_id() {
         "unknown order id is not credited"
     );
 }
+
+#[test]
+fn default_grace_matches_tantra_risk_single_otr_default() {
+    assert_eq!(
+        OtrBalanceConfig::default().min_operations_before_enforcement,
+        tantra_risk::DEFAULT_MIN_ORDERS_BEFORE_ENFORCEMENT
+    );
+}

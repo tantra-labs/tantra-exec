@@ -10,8 +10,9 @@
 //! Enforcement arms only after [`OtrBalanceConfig::
 //! min_operations_before_enforcement`] actions accumulate on an account, so
 //! brand-new accounts (whose provisional OTR denominator is 1) are not
-//! spuriously locked out — mirroring `tantra_risk::OtrConfig`
-//! `min_orders_before_enforcement`.
+//! spuriously locked out. The default is
+//! `tantra_risk::DEFAULT_MIN_ORDERS_BEFORE_ENFORCEMENT` (single OTR default,
+//! ADR 0008 §3.5).
 
 use rust_decimal::Decimal;
 
@@ -29,7 +30,7 @@ impl Default for OtrBalanceConfig {
     fn default() -> Self {
         Self {
             max_otr: Decimal::new(50, 0),
-            min_operations_before_enforcement: 25,
+            min_operations_before_enforcement: tantra_risk::DEFAULT_MIN_ORDERS_BEFORE_ENFORCEMENT,
         }
     }
 }

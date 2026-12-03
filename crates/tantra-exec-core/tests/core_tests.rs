@@ -18,7 +18,7 @@ use tantra_exec_core::{
     OrderAck, OrderRequest, OrderStatus, RateLimitedBroker, RateLimiterConfig, RequestPriority,
     RiskGatedExecutor, RiskRefusal, TokenBucketRateLimiter,
 };
-use tantra_risk::RiskEngine;
+use tantra_risk::{RiskEngine, SharedRiskEngine};
 
 fn limit_req(symbol: &str, qty: u64, price: &str) -> OrderRequest {
     OrderRequest::with_id(
@@ -42,11 +42,8 @@ fn uuid_v4() -> Uuid {
 #[tokio::test]
 async fn risk_gated_executor_blocks_rejected_orders() {
     let mock = MockBrokerExecutor::new(false);
-    let risk_engine = Arc::new(Mutex::new(RiskEngine::default()));
-    {
-        let mut engine = risk_engine.lock().await;
-        engine.register_algo("algo-te-core-test");
-    }
+    let risk_engine = SharedRiskEngine::new(RiskEngine::default());
+    risk_engine.with(|e| e.register_algo("algo-te-core-test"));
     let gated = RiskGatedExecutor::new(mock, risk_engine.clone());
 
     let valid_req = limit_req("TCS", 10, "3000.00");
@@ -56,10 +53,7 @@ async fn risk_gated_executor_blocks_rejected_orders() {
     assert_eq!(ack.status, OrderStatus::New);
 
     // 2. Trip global halt
-    {
-        let mut engine = risk_engine.lock().await;
-        engine.halt_global("Manual kill-switch", chrono::Utc::now());
-    }
+    risk_engine.with(|e| e.halt_global("Manual kill-switch", chrono::Utc::now()));
 
     // 3. New order immediately refused without dispatching to broker
     let err = gated
@@ -84,11 +78,8 @@ async fn risk_gated_executor_blocks_rejected_orders() {
 #[tokio::test]
 async fn risk_gated_executor_composes_as_dyn_broker() {
     let mock = MockBrokerExecutor::accept_all();
-    let risk_engine = Arc::new(Mutex::new(RiskEngine::default()));
-    {
-        let mut engine = risk_engine.lock().await;
-        engine.register_algo("algo-te-core-test");
-    }
+    let risk_engine = SharedRiskEngine::new(RiskEngine::default());
+    risk_engine.with(|e| e.register_algo("algo-te-core-test"));
     let gated = RiskGatedExecutor::new(mock, risk_engine.clone());
 
     // Coerce the gated wrapper into a trait object and wrap it again in Arc:
@@ -103,10 +94,7 @@ async fn risk_gated_executor_composes_as_dyn_broker() {
     assert_eq!(ack.status, OrderStatus::New);
 
     // 2. Global halt -> order refused synchronously without reaching the broker.
-    {
-        let mut engine = risk_engine.lock().await;
-        engine.halt_global("Manual kill-switch", chrono::Utc::now());
-    }
+    risk_engine.with(|e| e.halt_global("Manual kill-switch", chrono::Utc::now()));
     let err = broker.place_order(req).await.unwrap_err();
     match err {
         BrokerError::RiskRefusal(inner) => {
@@ -693,4 +681,220 @@ async fn rate_limited_wrapper_prioritizes_cancellations() {
         now_verdict.await.unwrap(),
         fetch.await.unwrap(),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Risk gate: modify / bracket / shared engine (root gap 0013, ADR 0008)
+// ---------------------------------------------------------------------------
+
+fn gated_registered() -> (RiskGatedExecutor<MockBrokerExecutor>, SharedRiskEngine) {
+    let engine = SharedRiskEngine::new(RiskEngine::default());
+    engine.with(|e| e.register_algo("algo-te-core-test"));
+    (
+        RiskGatedExecutor::new(MockBrokerExecutor::accept_all(), engine.clone()),
+        engine,
+    )
+}
+
+fn assert_refusal(err: BrokerError) -> RiskRefusal {
+    match err {
+        BrokerError::RiskRefusal(inner) => *inner,
+        other => panic!("expected risk refusal, got {other:?}"),
+    }
+}
+
+fn new_price(p: &str) -> Option<Price> {
+    Some(Price::from_rupees(p).unwrap())
+}
+
+#[tokio::test]
+async fn modify_of_unknown_order_is_refused_fail_closed() {
+    let (gated, _engine) = gated_registered();
+    let err = gated
+        .modify_order("no-such-order", new_price("3001.00"), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        assert_refusal(err),
+        RiskRefusal::InvalidOrder { .. }
+    ));
+}
+
+#[tokio::test]
+async fn modify_after_global_halt_is_refused() {
+    let (gated, engine) = gated_registered();
+    let ack = gated
+        .place_order(limit_req("TCS", 10, "3000.00"))
+        .await
+        .unwrap();
+    engine.with(|e| e.halt_global("kill", chrono::Utc::now()));
+    let err = gated
+        .modify_order(&ack.order_id, new_price("3001.00"), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        assert_refusal(err),
+        RiskRefusal::GlobalHalted { .. }
+    ));
+}
+
+#[tokio::test]
+async fn modify_of_known_order_passes_the_gate_while_active() {
+    let (gated, _engine) = gated_registered();
+    let ack = gated
+        .place_order(limit_req("TCS", 10, "3000.00"))
+        .await
+        .unwrap();
+    // The mock adapter has no modify support: reaching the broker proves the
+    // gate passed (the error is not a risk refusal).
+    let err = gated
+        .modify_order(&ack.order_id, new_price("3001.00"), None)
+        .await
+        .unwrap_err();
+    assert!(!matches!(err, BrokerError::RiskRefusal(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn modify_after_cancel_is_refused_as_unknown() {
+    let (gated, _engine) = gated_registered();
+    let ack = gated
+        .place_order(limit_req("TCS", 10, "3000.00"))
+        .await
+        .unwrap();
+    BrokerExecutor::cancel_order(&gated, &ack.order_id)
+        .await
+        .unwrap();
+    let err = gated
+        .modify_order(&ack.order_id, new_price("3001.00"), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        assert_refusal(err),
+        RiskRefusal::InvalidOrder { .. }
+    ));
+}
+
+fn bracket_spec(algo: &str) -> tantra_exec_core::BracketOrderSpec {
+    let entry = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(2),
+        InstrumentId::try_new(Exchange::Nse, "TCS").unwrap(),
+        OrderSide::Buy,
+        OrderType::Limit(Price::from_rupees("3000.00").unwrap()),
+        Quantity::from_u64(10),
+        algo,
+    );
+    tantra_exec_core::BracketOrderSpec::new(
+        entry,
+        Price::from_rupees("2950.00").unwrap(),
+        vec![],
+        None,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn bracket_entry_is_gated_for_unregistered_algo_and_halt() {
+    let (gated, engine) = gated_registered();
+    let err = gated
+        .submit_bracket(bracket_spec("algo-unregistered"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::RiskRefusal(_)), "got {err:?}");
+
+    engine.with(|e| e.halt_global("kill", chrono::Utc::now()));
+    let err = gated
+        .submit_bracket(bracket_spec("algo-te-core-test"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        assert_refusal(err),
+        RiskRefusal::GlobalHalted { .. }
+    ));
+    assert!(gated.inner().placed_orders().await.is_empty());
+}
+
+#[tokio::test]
+async fn gates_built_from_one_shared_engine_share_halts() {
+    let engine = SharedRiskEngine::new(RiskEngine::default());
+    engine.with(|e| e.register_algo("algo-te-core-test"));
+    let a = RiskGatedExecutor::new(MockBrokerExecutor::accept_all(), engine.clone());
+    let b = RiskGatedExecutor::new(MockBrokerExecutor::accept_all(), engine.clone());
+    assert!(a.risk_engine().same_engine(b.risk_engine()));
+    a.risk_engine()
+        .with(|e| e.halt_global("kill", chrono::Utc::now()));
+    let err = b
+        .place_order(limit_req("TCS", 10, "3000.00"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        assert_refusal(err),
+        RiskRefusal::GlobalHalted { .. }
+    ));
+}
+
+fn gated_with_native_brackets() -> (RiskGatedExecutor<MockBrokerExecutor>, SharedRiskEngine) {
+    let engine = SharedRiskEngine::new(RiskEngine::default());
+    engine.with(|e| e.register_algo("algo-te-core-test"));
+    let caps = tantra_exec_core::BracketCapabilities {
+        native_bo: true,
+        ..tantra_exec_core::BracketCapabilities::none()
+    };
+    let mock = MockBrokerExecutor::accept_all().with_bracket_capabilities(caps);
+    (RiskGatedExecutor::new(mock, engine.clone()), engine)
+}
+
+#[tokio::test]
+async fn stop_update_of_unknown_bracket_is_refused() {
+    let (gated, _engine) = gated_with_native_brackets();
+    let err = gated
+        .modify_stop("BR-unknown", Price::from_rupees("2960.00").unwrap(), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        assert_refusal(err),
+        RiskRefusal::InvalidOrder { .. }
+    ));
+}
+
+#[tokio::test]
+async fn stop_may_tighten_but_never_widen() {
+    let (gated, _engine) = gated_with_native_brackets();
+    let ticket = gated
+        .submit_bracket(bracket_spec("algo-te-core-test"))
+        .await
+        .unwrap();
+    // Long entry with stop 2950: widening to 2900 is refused before the broker.
+    let err = gated
+        .modify_stop(
+            &ticket.bracket_id,
+            Price::from_rupees("2900.00").unwrap(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        assert_refusal(err),
+        RiskRefusal::StopWideningDenied { .. }
+    ));
+    // Tightening to 2970 passes; the gate then tracks 2970 as the current stop.
+    gated
+        .modify_stop(
+            &ticket.bracket_id,
+            Price::from_rupees("2970.00").unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    let err = gated
+        .modify_stop(
+            &ticket.bracket_id,
+            Price::from_rupees("2960.00").unwrap(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        assert_refusal(err),
+        RiskRefusal::StopWideningDenied { .. }
+    ));
 }

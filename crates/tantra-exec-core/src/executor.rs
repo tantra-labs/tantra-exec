@@ -3,13 +3,14 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use tantra_core::{
-    FillReport, Money, OrderAck, OrderRequest, OrderStatus, OrderType, Price, Quantity,
+    Decision, FillReport, InstrumentId, Money, OrderAck, OrderRequest, OrderSide, OrderStatus,
+    OrderType, Price, Quantity,
 };
 
 use crate::bracket::{
@@ -225,20 +226,78 @@ pub trait IcebergOrderExecutor: Send + Sync {
     }
 }
 
+/// Maximum number of resting orders the gate remembers (FIFO eviction).
+pub const DEFAULT_RESTING_ORDER_CAPACITY: usize = 10_000;
+
+/// Bounded FIFO `id -> V` index the gate keeps for orders and brackets it let through.
+#[derive(Debug)]
+struct BoundedIndex<V> {
+    map: HashMap<String, V>,
+    order: VecDeque<String>,
+}
+
+impl<V> Default for BoundedIndex<V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<V: Clone> BoundedIndex<V> {
+    fn insert(&mut self, id: String, value: V) {
+        if self.map.insert(id.clone(), value).is_none() {
+            self.order.push_back(id);
+        }
+        while self.map.len() > DEFAULT_RESTING_ORDER_CAPACITY {
+            match self.order.pop_front() {
+                Some(old) => {
+                    self.map.remove(&old);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn get(&self, id: &str) -> Option<V> {
+        self.map.get(id).cloned()
+    }
+
+    fn remove(&mut self, id: &str) {
+        if self.map.remove(id).is_some() {
+            self.order.retain(|k| k != id);
+        }
+    }
+}
+
+/// Orders placed through the gate: `order_id -> (instrument, algo_id)`.
+type RestingOrders = BoundedIndex<(InstrumentId, String)>;
+/// Brackets submitted through the gate: `bracket_id -> (entry side, current stop)`.
+type GatedBrackets = BoundedIndex<(OrderSide, Price)>;
+
 /// A wrapper around any [`BrokerExecutor`] that strictly enforces pre-trade risk checks
-/// via [`tantra_risk::RiskEngine`] prior to forwarding orders to the broker.
+/// via a shared [`tantra_risk::SharedRiskEngine`] prior to forwarding orders to the broker.
 ///
 /// This fulfills the SEBI mandate requiring a deterministic, stateful risk gate
-/// between automated strategy decisions and broker execution.
+/// between automated strategy decisions and broker execution. Placement, modify
+/// bracket entry and bracket stop updates (tighten-only) are all gated.
 pub struct RiskGatedExecutor<E: BrokerExecutor> {
     inner: E,
-    risk_engine: Arc<Mutex<tantra_risk::RiskEngine>>,
+    risk_engine: tantra_risk::SharedRiskEngine,
+    resting: std::sync::Mutex<RestingOrders>,
+    brackets: std::sync::Mutex<GatedBrackets>,
 }
 
 impl<E: BrokerExecutor> RiskGatedExecutor<E> {
     /// Create a new risk-gated broker executor.
-    pub fn new(inner: E, risk_engine: Arc<Mutex<tantra_risk::RiskEngine>>) -> Self {
-        Self { inner, risk_engine }
+    pub fn new(inner: E, risk_engine: tantra_risk::SharedRiskEngine) -> Self {
+        Self {
+            inner,
+            risk_engine,
+            resting: std::sync::Mutex::new(RestingOrders::default()),
+            brackets: std::sync::Mutex::new(GatedBrackets::default()),
+        }
     }
 
     /// Access the underlying broker executor.
@@ -247,8 +306,16 @@ impl<E: BrokerExecutor> RiskGatedExecutor<E> {
     }
 
     /// Access the shared risk engine.
-    pub fn risk_engine(&self) -> &Arc<Mutex<tantra_risk::RiskEngine>> {
+    pub fn risk_engine(&self) -> &tantra_risk::SharedRiskEngine {
         &self.risk_engine
+    }
+
+    fn resting_lock(&self) -> std::sync::MutexGuard<'_, RestingOrders> {
+        self.resting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn brackets_lock(&self) -> std::sync::MutexGuard<'_, GatedBrackets> {
+        self.brackets.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Place an order through the mandatory risk gate.
@@ -260,27 +327,34 @@ impl<E: BrokerExecutor> RiskGatedExecutor<E> {
         let now = Utc::now();
 
         // 1. Mandatory Pre-Trade Risk Gate Evaluation
-        {
-            let mut engine = self.risk_engine.lock().await;
-            engine.check_order(&req, now).map_err(BrokerError::from)?;
-        }
+        self.risk_engine
+            .with(|engine| engine.check_order(&req, now).map_err(BrokerError::from))?;
+
+        let instrument = req.instrument.clone();
+        let algo_id = req.algo_id.to_string();
 
         // 2. Dispatch to Broker
-        self.inner.place_order(req).await
+        let ack = self.inner.place_order(req).await?;
+        // A broker-rejected order never rests, so it cannot be modified later.
+        if ack.status != OrderStatus::Rejected {
+            self.resting_lock()
+                .insert(ack.order_id.clone(), (instrument, algo_id));
+        }
+        Ok(ack)
     }
 
     /// Cancel an order and record cancellation in the risk engine for OTR tracking.
     pub async fn cancel_order(&self, order_id: &str, algo_id: &str) -> Result<(), BrokerError> {
         self.inner.cancel_order(order_id).await?;
-        let mut engine = self.risk_engine.lock().await;
-        engine.record_cancellation(algo_id, Utc::now());
+        self.resting_lock().remove(order_id);
+        self.risk_engine
+            .with(|engine| engine.record_cancellation(algo_id, Utc::now()));
         Ok(())
     }
 
     /// Notify the risk engine of an execution fill report to update OTR and positions.
     pub async fn on_fill(&self, fill: &FillReport) {
-        let mut engine = self.risk_engine.lock().await;
-        engine.record_fill(fill);
+        self.risk_engine.with(|engine| engine.record_fill(fill));
     }
 }
 
@@ -366,9 +440,11 @@ impl<T: BrokerExecutor + ?Sized> BrokerExecutor for Arc<T> {
 /// The risk-gated wrapper is itself a [`BrokerExecutor`], so it can be stored as
 /// `Arc<dyn BrokerExecutor>` and composed under any further wrapper.
 ///
-/// Only the *placement* path is gated (mandatory pre-trade risk check via
-/// [`RiskGatedExecutor::place_order`]); passive reads and the trait-level
-/// `cancel_order` (which carries no `algo_id`) delegate to the inner broker.
+/// Gated paths: placement ([`RiskGatedExecutor::place_order`]), `modify_order`
+/// (refused fail-closed for orders unknown to the gate; otherwise checked as a
+/// `Decision::ModifyOrder`), and the entry leg of `submit_bracket`. Passive reads
+/// and the trait-level `cancel_order` (which carries no `algo_id`) delegate to the
+/// inner broker; a successful cancel drops the order from the gate's resting index.
 /// Use the inherent [`RiskGatedExecutor::cancel_order`] when OTR recording is
 /// required.
 #[async_trait]
@@ -386,7 +462,9 @@ impl<E: BrokerExecutor> BrokerExecutor for RiskGatedExecutor<E> {
     }
 
     async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {
-        self.inner.cancel_order(order_id).await
+        self.inner.cancel_order(order_id).await?;
+        self.resting_lock().remove(order_id);
+        Ok(())
     }
 
     async fn modify_order(
@@ -395,13 +473,41 @@ impl<E: BrokerExecutor> BrokerExecutor for RiskGatedExecutor<E> {
         new_price: Option<Price>,
         new_quantity: Option<Quantity>,
     ) -> Result<OrderAck, BrokerError> {
+        let known = self.resting_lock().get(order_id);
+        let Some((instrument, algo_id)) = known else {
+            return Err(BrokerError::from(tantra_risk::RiskRefusal::InvalidOrder {
+                error: "modify refused: order unknown to the risk gate".into(),
+            }));
+        };
+        let decision = Decision::ModifyOrder {
+            instrument,
+            new_qty: new_quantity,
+            new_price,
+            algo_id,
+            rationale: None,
+        };
+        self.risk_engine.with(|engine| {
+            engine
+                .check_decision(&decision, Utc::now())
+                .map_err(BrokerError::from)
+        })?;
         self.inner
             .modify_order(order_id, new_price, new_quantity)
             .await
     }
 
     async fn submit_bracket(&self, spec: BracketOrderSpec) -> Result<BracketTicket, BrokerError> {
-        self.inner.submit_bracket(spec).await
+        self.risk_engine.with(|engine| {
+            engine
+                .check_order(&spec.entry, Utc::now())
+                .map_err(BrokerError::from)
+        })?;
+        let side = spec.entry.side;
+        let initial_stop = spec.initial_stop;
+        let ticket = self.inner.submit_bracket(spec).await?;
+        self.brackets_lock()
+            .insert(ticket.bracket_id.clone(), (side, initial_stop));
+        Ok(ticket)
     }
 
     async fn modify_stop(
@@ -410,7 +516,26 @@ impl<E: BrokerExecutor> BrokerExecutor for RiskGatedExecutor<E> {
         new_stop: Price,
         new_qty: Option<Quantity>,
     ) -> Result<StopUpdate, BrokerError> {
-        self.inner.modify_stop(bracket_id, new_stop, new_qty).await
+        // Stops may only tighten (`RiskEngine::check_stop_update`); a bracket the gate
+        // did not see is refused fail-closed. Tightening is allowed under halts since
+        // it only reduces risk.
+        let Some((side, current_stop)) = self.brackets_lock().get(bracket_id) else {
+            return Err(BrokerError::from(tantra_risk::RiskRefusal::InvalidOrder {
+                error: "stop update refused: bracket unknown to the risk gate".into(),
+            }));
+        };
+        self.risk_engine.with(|engine| {
+            engine
+                .check_stop_update(side, current_stop, new_stop)
+                .map_err(BrokerError::from)
+        })?;
+        let update = self
+            .inner
+            .modify_stop(bracket_id, new_stop, new_qty)
+            .await?;
+        self.brackets_lock()
+            .insert(bracket_id.to_string(), (side, update.stop));
+        Ok(update)
     }
 
     fn bracket_capabilities(&self) -> BracketCapabilities {

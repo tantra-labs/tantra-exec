@@ -33,7 +33,7 @@ workspace itself is the gateway):
 | `tantra-exec-core` | Canonical ports & shared machinery | `BrokerExecutor` trait v2, `IcebergOrderExecutor`, `RiskGatedExecutor`, `MockBrokerExecutor`, `ExecutionStream`/`BrokerExecutionEvent`, prioritized `TokenBucketRateLimiter`, `RateLimitedBroker`, `ProductType` taxonomy, exact wire/`decimal` helpers, `BrokerEnumMap` wire tables, `BrokerError` taxonomy, Prometheus/OTel telemetry |
 | `tantra-exec-auth` | Headless session & TOTP auth | RFC 6238 `Totp` (SHA-1/SHA-256), credential stores (env/memory/keyring), headless login flows, `SessionTokens`/`TokenCache`/`SessionManager`, 08:30 IST `DailyRefreshScheduler`, CDSL eDIS pre-authorization |
 | `tantra-exec-slicer` | Order slicing engine | `FreezeLimitCatalog` (builtin NIFTY/BANKNIFTY caps), `FreezeLimitSlicer` + `SlicePlan`, native/synthetic iceberg, TWAP scheduler, deterministic jitter |
-| `tantra-exec-router` | Smart Order Router | `ResilientRouter` (cost/latency/pinned policies), `HealthTracker` circuit breakers, `OtrLedger` balancing, legacy `SmartOrderRouter` + `ExecRouter` |
+| `tantra-exec-router` | Smart Order Router | `ResilientRouter` (cost/latency/pinned policies), `HealthTracker` circuit breakers, `OtrLedger` balancing |
 | `tantra-exec-audit` | Regulatory audit journal | SHA-256 hash-chained fsynced JSONL segment WAL, Parquet compaction, 17-column SEBI Annexure CSV, `tantra-audit-export` CLI |
 | `tantra-exec-zerodha` | Kite Connect v3 adapter | REST executor (place/modify/cancel, order book, positions, margins), postback webhook listener, Kite Ticker order stream, native iceberg |
 | `tantra-exec-upstox` | Upstox v2 adapter | REST executor (place, read-then-patch modify, cancel, order book, positions, funds), portfolio RSS WebSocket order feed |

@@ -2,7 +2,7 @@
 
 Documents `crates/tantra-exec-router/src/`: the resilient multi-broker Smart
 Order Router with cost-optimized routing, health circuit breakers, SEBI OTR
-balancing, and automated failover, plus the legacy risk-integrated router.
+balancing, and automated failover.
 
 ## Module Map
 
@@ -12,7 +12,6 @@ balancing, and automated failover, plus the legacy risk-integrated router.
 | `cost.rs` | `BrokerCostModel` — modeled brokerage per product/notional |
 | `health.rs` | `HealthTracker`, `CircuitState`, `HealthConfig` — per-account circuit breakers |
 | `otr.rs` | `OtrLedger`, `OtrBalanceConfig` — SEBI Order-to-Trade Ratio balancing |
-| `lib.rs` | Legacy `SmartOrderRouter` (integrated `RiskEngine`) + `ExecRouter` (backward compat) |
 
 ## `ResilientRouter` v2
 
@@ -83,19 +82,14 @@ time is injected as explicit `DateTime<Utc>`.
 with ample buffer. Enforcement arms only after the minimum operations guard,
 protecting brand-new accounts from cold-start rejection.
 
-## Legacy Routers (`lib.rs`)
-
-* `SmartOrderRouter` — integrated flow: `RiskEngine::check_order(&req, now)`
-  **before** dispatch to a registered broker; `register_broker`,
-  `route_order`, `record_fill`, `record_cancellation`.
-* `ExecRouter` — backward-compatible OTR counter per scrip/day with exact
-  `notional(p, q)` / `notional_exact(p, q)` helpers.
-
 ## Pre-Trade Risk Gating
 
 Pre-trade SEBI risk gating stays upstream of `ResilientRouter`: wrap registry
-executors in `tantra_exec_core::RiskGatedExecutor`, or use the legacy
-`SmartOrderRouter` for the integrated risk-engine flow.
+executors in `tantra_exec_core::RiskGatedExecutor`, constructed over a shared
+`tantra_risk::SharedRiskEngine` (root ADR 0008) so every gate in a composition
+root consults one engine. Placement, `modify_order` (orders unknown to the gate
+are refused fail-closed), bracket entry, and bracket stop updates (tighten-only via
+`RiskEngine::check_stop_update`; unknown brackets refused) are all gated.
 
 ## Related
 
