@@ -1,0 +1,14 @@
+[
+  {"name":"open_long","fills":[{"side":"BUY","qty":"10","price":"100.5"}],
+   "expected":{"side":"LONG","quantity":"10","avg_price":"100.5","realized_pnl":"0","per_fill_realized":["0"]}},
+  {"name":"same_side_add_non_terminating_avg","fills":[{"side":"BUY","qty":"3","price":"100"},{"side":"BUY","qty":"4","price":"100.5"}],
+   "expected":{"side":"LONG","quantity":"7","avg_price":"100.28571428571428571428571429","realized_pnl":"0","per_fill_realized":["0","0"]}},
+  {"name":"partial_close_long","fills":[{"side":"BUY","qty":"100","price":"100"},{"side":"SELL","qty":"40","price":"110.25"}],
+   "expected":{"side":"LONG","quantity":"60","avg_price":"100","realized_pnl":"410","per_fill_realized":["0","410"]}},
+  {"name":"full_close_long","fills":[{"side":"BUY","qty":"10","price":"100"},{"side":"SELL","qty":"10","price":"95.5"}],
+   "expected":{"side":"LONG","quantity":"0","avg_price":"100","realized_pnl":"-45","per_fill_realized":["0","-45"]}},
+  {"name":"flip_long_to_short","fills":[{"side":"BUY","qty":"10","price":"100"},{"side":"SELL","qty":"25","price":"105"}],
+   "expected":{"side":"SHORT","quantity":"15","avg_price":"105","realized_pnl":"50","per_fill_realized":["0","50"]}},
+  {"name":"short_cover_partial_then_full","fills":[{"side":"SELL","qty":"20","price":"200"},{"side":"BUY","qty":"5","price":"190.5"},{"side":"BUY","qty":"15","price":"205"}],
+   "expected":{"side":"SHORT","quantity":"0","avg_price":"200","realized_pnl":"-27.5","per_fill_realized":["0","47.5","-75"]}}
+]
