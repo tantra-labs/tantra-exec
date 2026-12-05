@@ -15,6 +15,7 @@ name = "tantra_exec_paper"
 tantra-core.workspace = true
 tantra-exec-core.workspace = true
 tantra-risk.workspace = true
+tantra-ledger.workspace = true
 # Exact decimal arithmetic; `rust_decimal_macros` supplies the `dec!` literal
 # macro used by the ported slippage model.
 rust_decimal.workspace = true

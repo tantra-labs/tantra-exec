@@ -38,7 +38,7 @@ pub use executor::PaperExchangeExecutor;
 pub use latency::{MisSquareOffLatency, NetworkLatency, SeededRng};
 pub use lifecycle::{ExchangeError, ExchangeEvent, OrderState, WorkingOrder};
 pub use mis::{MisSquareOffManager, SquareOffResult};
-pub use paper::{AccountState, CashDeposit, FillCostFn, PaperExchange, ZeroFillCost};
+pub use paper::{CashDeposit, FillCostFn, PaperExchange, ZeroFillCost};
 pub use slippage::{AdverseFillModel, SlippageModel};
 
 // Canonical shared-kernel re-exports (unified strictly on tantra-core).

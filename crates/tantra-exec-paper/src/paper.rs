@@ -26,6 +26,9 @@ use tantra_core::{
     Price, Quantity, Tick, TimeInForce,
 };
 
+use tantra_core::PositionSide;
+use tantra_ledger::portfolio::{AccountFillError, AccountState};
+
 use crate::book;
 use crate::latency::NetworkLatency;
 use crate::lifecycle::{ExchangeError, ExchangeEvent, OrderState, WorkingOrder};
@@ -48,15 +51,6 @@ impl FillCostFn for ZeroFillCost {
     fn compute(&self, _side: OrderSide, _notional: Decimal) -> Decimal {
         Decimal::ZERO
     }
-}
-
-/// Per-account cash and signed positions.
-#[derive(Debug, Clone, Default)]
-pub struct AccountState {
-    /// Free cash balance in INR (exact decimal).
-    pub cash: Decimal,
-    /// Net signed position per instrument (positive = long, negative = short).
-    pub positions: HashMap<InstrumentId, Decimal>,
 }
 
 /// One external cash inflow (SIP contribution) on the paper account tape.
@@ -114,9 +108,10 @@ impl PaperExchange {
     /// Create a new paper exchange with an initial INR cash balance.
     pub fn new(initial_cash: Decimal) -> Self {
         Self {
-            account: AccountState {
-                cash: initial_cash,
-                positions: HashMap::new(),
+            account: {
+                let mut account = AccountState::new(Currency::Inr, Vec::new());
+                account.cash = Money::inr(initial_cash);
+                account
             },
             account_id: AccountId::new("paper"),
             books: HashMap::new(),
@@ -165,9 +160,10 @@ impl PaperExchange {
         let new_cash = self
             .account
             .cash
+            .amount()
             .checked_add(amount.amount())
             .ok_or_else(|| ExchangeError::Invalid("deposit overflows cash balance".into()))?;
-        self.account.cash = new_cash;
+        self.account.cash = Money::inr(new_cash);
         let balance_after = Money::inr(new_cash);
         self.deposits.push(CashDeposit {
             amount,
@@ -349,13 +345,13 @@ impl PaperExchange {
             };
             if crossed {
                 self.trigger_stop(&id, now);
-                self.match_order(&id, now);
+                self.match_order(&id, now)?;
             }
             return Ok(id);
         }
 
         // Market / limit: match immediately (a non-marketable limit rests).
-        self.match_order(&id, now);
+        self.match_order(&id, now)?;
         Ok(id)
     }
 
@@ -445,7 +441,7 @@ impl PaperExchange {
                         .unwrap_or(Quantity::ZERO);
             }
         }
-        self.match_order(broker_order_id, now);
+        self.match_order(broker_order_id, now)?;
         Ok(())
     }
 
@@ -550,7 +546,9 @@ impl PaperExchange {
             };
             if should_trigger {
                 self.trigger_stop(&id, now);
-                self.match_order(&id, now);
+                // Fill arithmetic over valid value objects cannot fail; the
+                // void feed path has no error channel.
+                let _ = self.match_order(&id, now);
                 continue;
             }
             let resting = self
@@ -559,7 +557,7 @@ impl PaperExchange {
                 .map(|o| o.is_resting())
                 .unwrap_or(false);
             if resting {
-                self.match_order(&id, now);
+                let _ = self.match_order(&id, now);
             }
         }
     }
@@ -630,30 +628,40 @@ impl PaperExchange {
     }
 
     /// Signed net positions per instrument.
-    pub fn positions(&self) -> &HashMap<InstrumentId, Decimal> {
-        &self.account.positions
+    ///
+    /// Owned projection of the ledger account; closed positions remain as
+    /// zero-quantity entries, never-traded instruments are absent.
+    pub fn positions(&self) -> HashMap<InstrumentId, Decimal> {
+        self.account
+            .positions
+            .iter()
+            .map(|p| {
+                let signed = match p.side {
+                    PositionSide::Long => p.quantity.value(),
+                    PositionSide::Short => -p.quantity.value(),
+                };
+                (p.instrument.clone(), signed)
+            })
+            .collect()
     }
 
     /// Current free cash balance (INR).
     pub fn cash(&self) -> Decimal {
-        self.account.cash
+        self.account.cash.amount()
     }
 
     /// Equity = cash + Σ(position qty × last price).
     pub fn equity(&self) -> Decimal {
-        let positions = self
-            .account
-            .positions
-            .iter()
-            .fold(Decimal::ZERO, |acc, (inst, qty)| {
-                let last = self
-                    .last_prices
-                    .get(inst)
-                    .map(|p| p.value())
-                    .unwrap_or(Decimal::ZERO);
-                acc + qty * last
-            });
-        self.account.cash + positions
+        let positions = self.account.positions.iter().fold(Decimal::ZERO, |acc, p| {
+            let last = self
+                .last_prices
+                .get(&p.instrument)
+                .map(|p| p.value())
+                .unwrap_or(Decimal::ZERO);
+            let qty = self.account.net_quantity(&p.instrument);
+            acc + qty * last
+        });
+        self.account.cash.amount() + positions
     }
 
     /// Current best bid/ask spread for an instrument, if a book exists.
@@ -684,7 +692,7 @@ impl PaperExchange {
     ///    participation-capped), applying adverse-fill slippage when configured.
     /// 3. IOC remainder → cancel; otherwise rest (`PartiallyFilled` once
     ///    partially filled, else `Working`).
-    fn match_order(&mut self, order_id: &str, now: DateTime<Utc>) {
+    fn match_order(&mut self, order_id: &str, now: DateTime<Utc>) -> Result<(), ExchangeError> {
         let (instrument, side, tif, limit) = match self.orders.get(order_id) {
             Some(o) => (
                 o.instrument.clone(),
@@ -692,19 +700,19 @@ impl PaperExchange {
                 o.tif,
                 o.order_type.limit_price(),
             ),
-            None => return,
+            None => return Ok(()),
         };
         // Armed stops (`New`) and terminal orders never match; `StopTriggered`
         // orders (just breached) match as their converted Market/Limit type.
         let state = match self.orders.get(order_id) {
             Some(o) => o.state,
-            None => return,
+            None => return Ok(()),
         };
         if !matches!(
             state,
             OrderState::Working | OrderState::PartiallyFilled | OrderState::StopTriggered
         ) {
-            return;
+            return Ok(());
         }
 
         // --- Rule 1: contra resting participants, price-time priority ---
@@ -779,7 +787,7 @@ impl PaperExchange {
                 Quantity::try_new(take).unwrap_or(Quantity::ZERO),
                 contra_price,
                 now,
-            );
+            )?;
             let done = self
                 .orders
                 .get(order_id)
@@ -843,14 +851,9 @@ impl PaperExchange {
                     let filled_qty = Decimal::from(filled_i64);
                     let notional = fill_price.value() * filled_qty;
                     let fee = self.cost_fn.compute(side, notional);
-                    self.apply_account(&instrument, side, notional, filled_qty, fee);
-                    self.update_order_fill(
-                        order_id,
-                        Quantity::try_new(filled_qty).unwrap_or(Quantity::ZERO),
-                        fill_price,
-                        fee,
-                        now,
-                    );
+                    let fill_qty = Quantity::try_new(filled_qty).unwrap_or(Quantity::ZERO);
+                    self.apply_account(&instrument, side, fill_qty, fill_price, fee, now)?;
+                    self.update_order_fill(order_id, fill_qty, fill_price, fee, now);
                 }
             }
         }
@@ -876,6 +879,7 @@ impl PaperExchange {
                 self.remove_from_by_instrument(order_id);
             }
         }
+        Ok(())
     }
 
     /// Apply a single price-improved fill of `take` at `price` between the
@@ -888,16 +892,16 @@ impl PaperExchange {
         take: Quantity,
         price: Price,
         now: DateTime<Utc>,
-    ) {
+    ) -> Result<(), ExchangeError> {
         let notional = price.value() * take.value();
         let (aggressor_side, participant_side, instrument) = {
             let aggressor = match self.orders.get(aggressor_id) {
                 Some(o) => o,
-                None => return,
+                None => return Ok(()),
             };
             let participant = match self.orders.get(participant_id) {
                 Some(o) => o,
-                None => return,
+                None => return Ok(()),
             };
             (
                 aggressor.side,
@@ -907,22 +911,18 @@ impl PaperExchange {
         };
         let aggressor_fee = self.cost_fn.compute(aggressor_side, notional);
         let participant_fee = self.cost_fn.compute(participant_side, notional);
-        self.apply_account(
-            &instrument,
-            aggressor_side,
-            notional,
-            take.value(),
-            aggressor_fee,
-        );
+        self.apply_account(&instrument, aggressor_side, take, price, aggressor_fee, now)?;
         self.apply_account(
             &instrument,
             participant_side,
-            notional,
-            take.value(),
+            take,
+            price,
             participant_fee,
-        );
+            now,
+        )?;
         self.update_order_fill(aggressor_id, take, price, aggressor_fee, now);
         self.update_order_fill(participant_id, take, price, participant_fee, now);
+        Ok(())
     }
 
     /// Update one order's fill state (VWAP avg price, filled/remaining qty),
@@ -1030,35 +1030,21 @@ impl PaperExchange {
         });
     }
 
-    /// Apply a cash + position update for one side of a fill.
+    /// Apply a cash + position update for one side of a fill via the
+    /// canonical ledger account.
     fn apply_account(
         &mut self,
         instrument: &InstrumentId,
         side: OrderSide,
-        notional: Decimal,
-        qty: Decimal,
+        qty: Quantity,
+        price: Price,
         fee: Decimal,
-    ) {
-        match side {
-            OrderSide::Buy => {
-                self.account.cash -= notional + fee;
-                let entry = self
-                    .account
-                    .positions
-                    .entry(instrument.clone())
-                    .or_insert(Decimal::ZERO);
-                *entry += qty;
-            }
-            OrderSide::Sell => {
-                self.account.cash += notional - fee;
-                let entry = self
-                    .account
-                    .positions
-                    .entry(instrument.clone())
-                    .or_insert(Decimal::ZERO);
-                *entry -= qty;
-            }
-        }
+        now: DateTime<Utc>,
+    ) -> Result<(), ExchangeError> {
+        self.account
+            .apply_order_fill(instrument, side, qty, price, Money::inr(fee), now)
+            .map(|_| ())
+            .map_err(|e: AccountFillError| ExchangeError::Invalid(e.to_string()))
     }
 
     /// Returns `true` when `instrument` has a working/partially-filled contra

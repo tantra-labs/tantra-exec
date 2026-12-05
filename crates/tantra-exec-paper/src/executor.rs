@@ -224,7 +224,7 @@ impl BrokerExecutor for PaperExchangeExecutor {
     async fn fetch_positions(&self) -> Result<Vec<BrokerPosition>, BrokerError> {
         let exchange = self.exchange.lock().unwrap();
         let mut positions = Vec::new();
-        for (instrument, qty) in exchange.positions() {
+        for (instrument, qty) in &exchange.positions() {
             let side = if *qty > Decimal::ZERO {
                 PositionSide::Long
             } else if *qty < Decimal::ZERO {
@@ -260,7 +260,7 @@ impl BrokerExecutor for PaperExchangeExecutor {
         orders: &[OrderRequest],
     ) -> Result<BasketMarginEstimate, BrokerError> {
         let exchange = self.exchange.lock().map_err(poisoned)?;
-        let mut positions = exchange.positions().clone();
+        let mut positions = exchange.positions();
         let mut per_leg = Vec::with_capacity(orders.len());
         let mut total = Decimal::ZERO;
         for order in orders {
