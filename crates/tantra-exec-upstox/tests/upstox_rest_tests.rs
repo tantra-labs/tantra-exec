@@ -15,7 +15,7 @@ use tantra_core::{
     Exchange, InstrumentId, OrderRequest, OrderSide, OrderStatus, OrderType, Price, Quantity,
 };
 use tantra_exec_core::tag::OrderTag;
-use tantra_exec_core::{BrokerError, BrokerExecutor, PositionSide, ProductType};
+use tantra_exec_core::{BrokerError, BrokerExecutor, PositionSide, Product};
 use tantra_exec_upstox::{UpstoxExecutor, map_upstox_error};
 
 type Logged = Arc<Mutex<Vec<(String, Value)>>>;
@@ -45,7 +45,7 @@ async fn place_order_posts_exact_json_payload() {
         .with_state(logged.clone());
     let base = spawn_mock(app).await;
     let executor =
-        UpstoxExecutor::with_base_url("k", "tok-1", &base).with_product(ProductType::MisIntraday);
+        UpstoxExecutor::with_base_url("k", "tok-1", &base).with_product(Product::Intraday);
 
     let req = OrderRequest::with_id(
         tantra_core::uuid::Uuid::from_u128(1),
@@ -357,12 +357,12 @@ async fn order_book_maps_lowercase_statuses_and_sls() {
         book[0].timestamp.format("%Y-%m-%dT%H:%M:%S").to_string(),
         "2024-02-21T09:10:02"
     );
-    assert_eq!(book[0].product, Some(ProductType::CncDelivery));
+    assert_eq!(book[0].product, Some(Product::Delivery));
 
     let slm = &book[1];
     assert!(matches!(slm.order_type, OrderType::StopLoss(_)));
     assert_eq!(slm.instrument.exchange(), Exchange::Mcx);
-    assert_eq!(slm.product, Some(ProductType::MtfMargin));
+    assert_eq!(slm.product, Some(Product::Mtf));
     assert_eq!(slm.trigger_price.unwrap().value().to_string(), "51200");
 
     let rejected = &book[2];

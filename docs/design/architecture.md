@@ -30,7 +30,7 @@ workspace itself is the gateway):
 
 | Sub-Crate | Role | Public Surface |
 | :--- | :--- | :--- |
-| `tantra-exec-core` | Canonical ports & shared machinery | `BrokerExecutor` trait v2, `IcebergOrderExecutor`, `RiskGatedExecutor`, `MockBrokerExecutor`, `ExecutionStream`/`BrokerExecutionEvent`, prioritized `TokenBucketRateLimiter`, `RateLimitedBroker`, `ProductType` taxonomy, exact wire/`decimal` helpers, `BrokerEnumMap` wire tables, `BrokerError` taxonomy, Prometheus/OTel telemetry |
+| `tantra-exec-core` | Canonical ports & shared machinery | `BrokerExecutor` trait v2, `IcebergOrderExecutor`, `RiskGatedExecutor`, `MockBrokerExecutor`, `ExecutionStream`/`BrokerExecutionEvent`, prioritized `TokenBucketRateLimiter`, `RateLimitedBroker`, `ProductCodes` broker-token ACL over core `Product`, exact wire/`decimal` helpers, `BrokerEnumMap` wire tables, `BrokerError` taxonomy, Prometheus/OTel telemetry |
 | `tantra-exec-auth` | Headless session & TOTP auth | RFC 6238 `Totp` (SHA-1/SHA-256), credential stores (env/memory/keyring), headless login flows, `SessionTokens`/`TokenCache`/`SessionManager`, 08:30 IST `DailyRefreshScheduler`, CDSL eDIS pre-authorization |
 | `tantra-exec-slicer` | Order slicing engine | `FreezeLimitCatalog` (builtin NIFTY/BANKNIFTY caps), `FreezeLimitSlicer` + `SlicePlan`, native/synthetic iceberg, TWAP scheduler, deterministic jitter |
 | `tantra-exec-router` | Smart Order Router | `ResilientRouter` (cost/latency/pinned policies), `HealthTracker` circuit breakers, `OtrLedger` balancing |

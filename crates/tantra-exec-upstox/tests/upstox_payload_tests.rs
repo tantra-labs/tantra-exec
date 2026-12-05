@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use tantra_core::{Exchange, InstrumentId, OrderRequest, OrderSide, OrderType, Price, Quantity};
 use tantra_exec_core::tag::{DecodedOrderTag, OrderTag, UPSTOX_TAG_MAX_LEN};
-use tantra_exec_core::{BrokerError, ProductType};
+use tantra_exec_core::{BrokerError, Product};
 use tantra_exec_upstox::{UpstoxExecutor, UpstoxOrderPayload};
 
 #[test]
@@ -24,7 +24,7 @@ fn payload_uses_exact_decimal_strings_never_f64_and_carries_idempotent_tag() {
         "algo-upstox",
     );
 
-    let payload = UpstoxExecutor::build_order_payload(&req, ProductType::CncDelivery).unwrap();
+    let payload = UpstoxExecutor::build_order_payload(&req, Product::Delivery).unwrap();
     assert_eq!(payload.transaction_type, "SELL");
     assert_eq!(payload.order_type, "LIMIT");
     assert_eq!(payload.quantity, 5);
@@ -64,10 +64,10 @@ fn payload_product_taxonomy_full_mapping() {
         "algo-taxonomy",
     );
     for (product, token) in [
-        (ProductType::CncDelivery, "D"),
-        (ProductType::MisIntraday, "I"),
-        (ProductType::NrmlDerivative, "M"),
-        (ProductType::MtfMargin, "MTF"),
+        (Product::Delivery, "D"),
+        (Product::Intraday, "I"),
+        (Product::Normal, "M"),
+        (Product::Mtf, "MTF"),
     ] {
         let payload = UpstoxExecutor::build_order_payload(&req, product).unwrap();
         assert_eq!(payload.product, token);
@@ -84,7 +84,7 @@ fn payload_market_order_has_no_price_trigger() {
         Quantity::from_u64(10),
         "algo-mkt",
     );
-    let payload = UpstoxExecutor::build_order_payload(&req, ProductType::MisIntraday).unwrap();
+    let payload = UpstoxExecutor::build_order_payload(&req, Product::Intraday).unwrap();
     assert!(payload.price.is_none());
     assert!(payload.trigger_price.is_none());
 }
@@ -99,7 +99,7 @@ fn payload_stop_loss_carries_exact_trigger() {
         Quantity::from_u64(3),
         "algo-stop",
     );
-    let payload = UpstoxExecutor::build_order_payload(&req, ProductType::NrmlDerivative).unwrap();
+    let payload = UpstoxExecutor::build_order_payload(&req, Product::Normal).unwrap();
     assert_eq!(payload.order_type, "SL-M");
     assert_eq!(payload.trigger_price, Some("1625.85".to_string()));
     assert_eq!(payload.product, "M");
@@ -115,7 +115,7 @@ fn payload_rejects_fractional_quantity() {
         Quantity::try_new(rust_decimal::Decimal::from_str_exact("10.5").unwrap()).unwrap(),
         "algo-x",
     );
-    let err = UpstoxExecutor::build_order_payload(&req, ProductType::MisIntraday).unwrap_err();
+    let err = UpstoxExecutor::build_order_payload(&req, Product::Intraday).unwrap_err();
     assert!(matches!(err, BrokerError::InvalidRequest(_)));
 }
 
@@ -131,7 +131,7 @@ fn legacy_f64_fields_are_gone() {
         Quantity::from_u64(2),
         "algo-y",
     );
-    let payload = UpstoxExecutor::build_order_payload(&req, ProductType::CncDelivery).unwrap();
+    let payload = UpstoxExecutor::build_order_payload(&req, Product::Delivery).unwrap();
     let UpstoxOrderPayload { price, .. } = payload;
     assert_eq!(price, Some("79999.95".to_string()));
 }

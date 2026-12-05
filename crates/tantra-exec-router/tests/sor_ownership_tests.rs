@@ -10,7 +10,7 @@ use uuid::Uuid;
 use tantra_core::{OrderStatus, Quantity};
 use tantra_exec_core::{
     BrokerError, BrokerExecutionEvent, CorrelationKey, InMemoryOrderCorrelationStore,
-    OrderCorrelationStore, OrderSnapshot, OrderTag, ProductType,
+    OrderCorrelationStore, OrderSnapshot, OrderTag, Product,
 };
 use tantra_exec_router::{BrokerCostModel, ResilientRouter, SorConfig};
 
@@ -47,7 +47,7 @@ async fn terminal_event_evicts_ownership() {
     let router = ResilientRouter::new(SorConfig::default());
     router.register("a", broker.clone(), cost()).unwrap();
     let routed = router
-        .route_order(delivery_request(10), ProductType::CncDelivery, Utc::now())
+        .route_order(delivery_request(10), Product::Delivery, Utc::now())
         .await
         .unwrap();
     assert_eq!(router.tracked_orders(), 1);
@@ -126,7 +126,7 @@ async fn route_order_records_client_id_in_store() {
     let router = ResilientRouter::new(SorConfig::default()).with_correlation_store(store.clone());
     router.register("a", broker, cost()).unwrap();
     let routed = router
-        .route_order(delivery_request(10), ProductType::CncDelivery, Utc::now())
+        .route_order(delivery_request(10), Product::Delivery, Utc::now())
         .await
         .unwrap();
     assert_eq!(
@@ -166,7 +166,7 @@ async fn fully_filled_order_is_released_and_replays_do_not_double_count() {
     let router = ResilientRouter::new(SorConfig::default());
     router.register("a", broker, cost()).unwrap();
     let routed = router
-        .route_order(delivery_request(100), ProductType::CncDelivery, Utc::now())
+        .route_order(delivery_request(100), Product::Delivery, Utc::now())
         .await
         .unwrap();
     let id = routed.ack.order_id.clone();

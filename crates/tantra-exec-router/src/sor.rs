@@ -50,7 +50,7 @@ use rust_decimal::Decimal;
 use tantra_core::{OrderAck, OrderRequest, Price, Quantity};
 use tantra_exec_core::{
     BrokerError, BrokerExecutionEvent, BrokerExecutor, CorrelationKey, DecodedOrderTag,
-    OrderCorrelationStore, ProductType,
+    OrderCorrelationStore, Product,
 };
 
 use crate::cost::BrokerCostModel;
@@ -391,7 +391,7 @@ impl ResilientRouter {
     pub fn plan_route(
         &self,
         req: &OrderRequest,
-        product: ProductType,
+        product: Product,
         now: DateTime<Utc>,
     ) -> Result<Vec<String>, BrokerError> {
         let ranked = self.rank_candidates(req, product, now)?;
@@ -406,7 +406,7 @@ impl ResilientRouter {
     fn rank_candidates(
         &self,
         req: &OrderRequest,
-        product: ProductType,
+        product: Product,
         now: DateTime<Utc>,
     ) -> Result<Vec<Arc<BrokerRegistration>>, BrokerError> {
         let registered = self.registered.lock().unwrap();
@@ -485,7 +485,7 @@ impl ResilientRouter {
     pub async fn route_order(
         &self,
         req: OrderRequest,
-        product: ProductType,
+        product: Product,
         now: DateTime<Utc>,
     ) -> Result<RoutedAck, BrokerError> {
         let candidates = self.rank_candidates(&req, product, now)?;

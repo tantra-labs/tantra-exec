@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tantra_core::{
     Exchange, InstrumentId, Money, OrderRequest, OrderSide, OrderType, Price, Quantity,
 };
-use tantra_exec_core::{BrokerError, BrokerExecutor, ProductType};
+use tantra_exec_core::{BrokerError, BrokerExecutor, Product};
 use tantra_exec_zerodha::ZerodhaExecutor;
 
 type Captured = Arc<Mutex<(Option<String>, Option<String>)>>;
@@ -78,8 +78,7 @@ async fn bull_call_spread_margin() {
         "initial":{"total":129000.5},"final":{"total":9500.25},
         "orders":[{"total":9000},{"total":120000.5}]}});
     let (base, cap) = mock_with(reply, StatusCode::OK).await;
-    let ex =
-        ZerodhaExecutor::with_base_url("k", "t", base).with_product(ProductType::NrmlDerivative);
+    let ex = ZerodhaExecutor::with_base_url("k", "t", base).with_product(Product::Normal);
     let est = ex.estimate_basket_margin(&spread()).await.unwrap();
     assert_eq!(est.initial_margin, d("129000.50"));
     assert_eq!(est.final_margin, d("9500.25"));
@@ -100,8 +99,7 @@ async fn bull_call_spread_margin() {
 #[test]
 fn body_golden_market_and_stop_limit() {
     let market = order("NIFTY26DEC24000CE", OrderSide::Buy, OrderType::Market);
-    let body =
-        ZerodhaExecutor::build_basket_margin_body(&[market], ProductType::NrmlDerivative).unwrap();
+    let body = ZerodhaExecutor::build_basket_margin_body(&[market], Product::Normal).unwrap();
     assert!(body.contains("\"price\":0,\"trigger_price\":0"), "{body}");
 
     let sl = order(
@@ -112,8 +110,7 @@ fn body_golden_market_and_stop_limit() {
             limit: Price::from_rupees("98.00").unwrap(),
         },
     );
-    let body =
-        ZerodhaExecutor::build_basket_margin_body(&[sl], ProductType::NrmlDerivative).unwrap();
+    let body = ZerodhaExecutor::build_basket_margin_body(&[sl], Product::Normal).unwrap();
     assert!(
         body.contains("\"price\":98.00,\"trigger_price\":99.50"),
         "{body}"

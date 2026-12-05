@@ -77,7 +77,7 @@ so WireMock conformance harnesses can point flows at local mock servers):
 | `CdslGateway` / `HttpCdslGateway` | Transport abstraction for CDSL calls |
 
 SEBI requires CDSL eDIS (TPIN) authorization before equity delivery
-(`CncDelivery`) sells; the pre-authorizer batches the day's holdings in the
+(`Product::Delivery`) sells; the pre-authorizer batches the day's holdings in the
 pre-market window so intraday sells never block on TPIN entry during market
 hours.
 

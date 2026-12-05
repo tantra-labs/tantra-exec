@@ -32,11 +32,12 @@ use tantra_core::{
     InstrumentId, Money, OrderAck, OrderRequest, OrderSide, OrderStatus, OrderType, Price,
     Quantity, TimeInForce,
 };
+use tantra_exec_core::ProductCodes;
 use tantra_exec_core::decimal::{format_fixed_exact, quantity_to_u32_exact};
 use tantra_exec_core::wire;
 use tantra_exec_core::{
     BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition, BrokerRateCatalog,
-    DecodedOrderTag, OrderSnapshot, OrderTag, PositionSide, ProductType, RateLimitedBroker,
+    DecodedOrderTag, OrderSnapshot, OrderTag, PositionSide, Product, RateLimitedBroker,
 };
 
 /// Upstox execution adapter.
@@ -48,7 +49,7 @@ pub struct UpstoxExecutor {
     /// Base URL (configurable for testing)
     pub base_url: String,
     /// Default product used when an order carries no explicit taxonomy choice
-    pub product: ProductType,
+    pub product: Product,
     client: reqwest::Client,
 }
 
@@ -74,7 +75,7 @@ impl UpstoxExecutor {
             api_key: api_key.into(),
             access_token: tantra_core::SecretString::new(access_token),
             base_url: base_url.into(),
-            product: ProductType::CncDelivery,
+            product: Product::Delivery,
             client: reqwest::Client::builder()
                 .timeout(Self::REQUEST_TIMEOUT)
                 .build()
@@ -83,7 +84,7 @@ impl UpstoxExecutor {
     }
 
     /// Override the default product taxonomy for orders placed through this adapter.
-    pub fn with_product(mut self, product: ProductType) -> Self {
+    pub fn with_product(mut self, product: Product) -> Self {
         self.product = product;
         self
     }
@@ -118,7 +119,7 @@ impl UpstoxExecutor {
     /// (paise); `quantity` is a validated integral u32. No f64 anywhere.
     pub fn build_order_payload(
         req: &OrderRequest,
-        product: ProductType,
+        product: Product,
     ) -> Result<UpstoxOrderPayload, BrokerError> {
         let quantity_int = quantity_to_u32_exact(req.quantity.value())?;
 
@@ -154,7 +155,7 @@ impl UpstoxExecutor {
 
         Ok(UpstoxOrderPayload {
             quantity: quantity_int,
-            product: product.upstox().to_string(),
+            product: product.require_token("upstox")?.to_string(),
             validity: validity.to_string(),
             price: match price {
                 Some(p) => Some(format_fixed_exact(p.value(), 2)?),
@@ -588,10 +589,10 @@ impl BrokerExecutor for UpstoxExecutor {
                 Some(q) => q.value(),
                 None => quantity_field(&current.quantity, order_id, "quantity")?.value(),
             })?,
-            product: current
-                .product
-                .clone()
-                .unwrap_or_else(|| self.product.upstox().to_string()),
+            product: match current.product.clone() {
+                Some(p) => p,
+                None => self.product.require_token("upstox")?.to_string(),
+            },
             validity: "DAY".to_string(),
             price: Some(match new_price {
                 Some(p) => format_fixed_exact(p.value(), 2)?,
@@ -682,7 +683,7 @@ impl BrokerExecutor for UpstoxExecutor {
                     price: o.price.as_ref().and_then(wire::price_from_json),
                     trigger_price: o.trigger_price.as_ref().and_then(wire::price_from_json),
                     status: status_of(&o),
-                    product: o.product.as_deref().and_then(ProductType::from_upstox),
+                    product: o.product.as_deref().and_then(Product::from_upstox),
                     timestamp: o
                         .exchange_timestamp
                         .as_deref()
@@ -735,7 +736,7 @@ impl BrokerExecutor for UpstoxExecutor {
                     product: p
                         .product
                         .as_deref()
-                        .and_then(ProductType::from_upstox)
+                        .and_then(Product::from_upstox)
                         .unwrap_or(self.product),
                     side,
                     quantity,

@@ -2,14 +2,14 @@
 //! (plan §3.5).
 //!
 //! Indian transaction costs differ by broker class: zero-brokerage accounts
-//! for equity delivery (`CncDelivery`), flat-fee direct-access brokers for
+//! for equity delivery (`Delivery`), flat-fee direct-access brokers for
 //! high-frequency intraday futures/options, and classic percentage brokerage.
 //! The router ranks candidates by modeled order cost in exact `Decimal`
 //! arithmetic.
 
 use rust_decimal::Decimal;
 
-use tantra_exec_core::ProductType;
+use tantra_exec_core::Product;
 
 /// Static brokerage model of one registered broker account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,10 +38,10 @@ impl BrokerCostModel {
     /// `notional` is the parent notional (`limit price × quantity`); market
     /// orders carry no known notional (`0`), where percentage models
     /// degenerate to zero-cost and flat-fee models remain accurate.
-    pub fn order_cost(&self, product: ProductType, notional: Decimal) -> Decimal {
+    pub fn order_cost(&self, product: Product, notional: Decimal) -> Decimal {
         match self {
             Self::ZeroDelivery { intraday_bps } => {
-                if matches!(product, ProductType::CncDelivery) {
+                if matches!(product, Product::Delivery) {
                     Decimal::ZERO
                 } else {
                     notional * intraday_bps / Decimal::from(10_000)

@@ -137,57 +137,54 @@ async fn mock_broker_reject_mode_and_placed_recording() {
 
 #[test]
 fn product_taxonomy_broker_tokens_match_plan() {
-    use tantra_exec_core::ProductType;
+    use tantra_exec_core::{Product, ProductCodes};
 
-    assert_eq!(ProductType::CncDelivery.zerodha(), "CNC");
-    assert_eq!(ProductType::MisIntraday.zerodha(), "MIS");
-    assert_eq!(ProductType::NrmlDerivative.zerodha(), "NRML");
-    assert_eq!(ProductType::MtfMargin.zerodha(), "MTF");
+    assert_eq!(Product::Delivery.zerodha(), Some("CNC"));
+    assert_eq!(Product::Intraday.zerodha(), Some("MIS"));
+    assert_eq!(Product::Normal.zerodha(), Some("NRML"));
+    assert_eq!(Product::Mtf.zerodha(), Some("MTF"));
 
-    assert_eq!(ProductType::CncDelivery.upstox(), "D");
-    assert_eq!(ProductType::MisIntraday.upstox(), "I");
-    assert_eq!(ProductType::NrmlDerivative.upstox(), "M");
-    assert_eq!(ProductType::MtfMargin.upstox(), "MTF");
+    assert_eq!(Product::Delivery.upstox(), Some("D"));
+    assert_eq!(Product::Intraday.upstox(), Some("I"));
+    assert_eq!(Product::Normal.upstox(), Some("M"));
+    assert_eq!(Product::Mtf.upstox(), Some("MTF"));
 
-    assert_eq!(ProductType::CncDelivery.angelone(), "DELIVERY");
-    assert_eq!(ProductType::MisIntraday.angelone(), "INTRADAY");
-    assert_eq!(ProductType::NrmlDerivative.angelone(), "CARRYFORWARD");
-    assert_eq!(ProductType::MtfMargin.angelone(), "MTF");
+    assert_eq!(Product::Delivery.angelone(), Some("DELIVERY"));
+    assert_eq!(Product::Intraday.angelone(), Some("INTRADAY"));
+    assert_eq!(Product::Normal.angelone(), Some("CARRYFORWARD"));
+    assert_eq!(Product::Mtf.angelone(), Some("MTF"));
 }
 
 #[test]
 fn product_taxonomy_round_trip() {
-    use tantra_exec_core::ProductType;
+    use tantra_exec_core::{Product, ProductCodes};
     for (token, expected) in [
-        ("CNC", ProductType::CncDelivery),
-        ("MIS", ProductType::MisIntraday),
-        ("NRML", ProductType::NrmlDerivative),
-        ("MTF", ProductType::MtfMargin),
+        ("CNC", Product::Delivery),
+        ("MIS", Product::Intraday),
+        ("NRML", Product::Normal),
+        ("MTF", Product::Mtf),
     ] {
-        assert_eq!(ProductType::from_zerodha(token), Some(expected));
+        assert_eq!(Product::from_zerodha(token), Some(expected));
     }
     for (token, expected) in [
-        ("D", ProductType::CncDelivery),
-        ("I", ProductType::MisIntraday),
-        ("M", ProductType::NrmlDerivative),
-        ("MTF", ProductType::MtfMargin),
+        ("D", Product::Delivery),
+        ("I", Product::Intraday),
+        ("M", Product::Normal),
+        ("MTF", Product::Mtf),
     ] {
-        assert_eq!(ProductType::from_upstox(token), Some(expected));
+        assert_eq!(Product::from_upstox(token), Some(expected));
     }
     for (token, expected) in [
-        ("DELIVERY", ProductType::CncDelivery),
-        ("INTRADAY", ProductType::MisIntraday),
-        ("CARRYFORWARD", ProductType::NrmlDerivative),
+        ("DELIVERY", Product::Delivery),
+        ("INTRADAY", Product::Intraday),
+        ("CARRYFORWARD", Product::Normal),
     ] {
-        assert_eq!(ProductType::from_angelone(token), Some(expected));
+        assert_eq!(Product::from_angelone(token), Some(expected));
     }
-    assert_eq!(ProductType::from_zerodha("BOGUS"), None);
+    assert_eq!(Product::from_zerodha("BOGUS"), None);
     // Broker-agnostic token lookup
-    assert_eq!(
-        ProductType::MisIntraday.broker_token("zerodha"),
-        Some("MIS")
-    );
-    assert_eq!(ProductType::MisIntraday.broker_token("unknown"), None);
+    assert_eq!(Product::Intraday.broker_token("zerodha"), Some("MIS"));
+    assert_eq!(Product::Intraday.broker_token("unknown"), None);
 }
 
 // ---------------------------------------------------------------------------

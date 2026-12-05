@@ -30,12 +30,12 @@ use tantra_core::{
 };
 use tantra_exec_auth::tokens::SessionTokens;
 use tantra_exec_core::decimal::{format_fixed_exact, quantity_to_u32_exact};
-use tantra_exec_core::types::ProductType;
 use tantra_exec_core::wire;
 use tantra_exec_core::{
     BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition, BrokerRateCatalog,
     DecodedOrderTag, OrderSnapshot, OrderTag, PositionSide, RateLimitedBroker,
 };
+use tantra_exec_core::{Product, ProductCodes};
 
 /// Default SmartAPI 2.0 REST gateway.
 pub const DEFAULT_BASE_URL: &str = "https://apiconnect.angelone.in";
@@ -82,7 +82,7 @@ fn order_price_legs(order_type: &OrderType) -> Result<(String, String), BrokerEr
 /// and the `symboltoken` falls back to the symbol when no token is attached.
 /// Every placement carries the idempotent 20-char Base32 correlation `tag`
 /// derived from [`OrderRequest::client_order_id`].
-pub fn build_order_payload(req: &OrderRequest, product: ProductType) -> Result<Value, BrokerError> {
+pub fn build_order_payload(req: &OrderRequest, product: Product) -> Result<Value, BrokerError> {
     let quantity = quantity_to_u32_exact(req.quantity.value())?;
     let ordertype = order_type_token(&req.order_type);
     let (price, triggerprice) = order_price_legs(&req.order_type)?;
@@ -107,7 +107,7 @@ pub fn build_order_payload(req: &OrderRequest, product: ProductType) -> Result<V
         "exchange": req.instrument.exchange().as_str(),
         "transactiontype": transactiontype,
         "ordertype": ordertype,
-        "producttype": product.angelone(),
+        "producttype": product.require_token("angelone")?,
         "quantity": quantity,
         "price": price,
         "triggerprice": triggerprice,
@@ -250,7 +250,7 @@ fn parse_order_snapshot(row: &Value) -> Result<OrderSnapshot, BrokerError> {
         product: row
             .get("producttype")
             .and_then(Value::as_str)
-            .and_then(ProductType::from_angelone),
+            .and_then(Product::from_angelone),
         timestamp: row
             .get("orderentertime")
             .or_else(|| row.get("updatetime"))
@@ -273,7 +273,7 @@ pub struct AngelOneExecutor {
     client_code: String,
     api_key: String,
     expires_at: DateTime<Utc>,
-    default_product: ProductType,
+    default_product: Product,
 }
 
 impl AngelOneExecutor {
@@ -303,7 +303,7 @@ impl AngelOneExecutor {
             client_code: client_code.into(),
             api_key: api_key.into(),
             expires_at: tokens.expires_at,
-            default_product: ProductType::CncDelivery,
+            default_product: Product::Delivery,
         }
     }
 
@@ -323,8 +323,8 @@ impl AngelOneExecutor {
     }
 
     /// Override the product type used for orders that carry no product
-    /// attribution (defaults to [`ProductType::CncDelivery`]).
-    pub fn with_default_product(mut self, product: ProductType) -> Self {
+    /// attribution (defaults to [`Product::Delivery`]).
+    pub fn with_default_product(mut self, product: Product) -> Self {
         self.default_product = product;
         self
     }
@@ -623,7 +623,7 @@ impl BrokerExecutor for AngelOneExecutor {
             "variety": "NORMAL",
             "orderid": order_id,
             "ordertype": order_type_token(&current.order_type),
-            "producttype": product.angelone(),
+            "producttype": product.require_token("angelone")?,
             "quantity": quantity_to_u32_exact(quantity.value())?,
             "price": format_fixed_exact(price.value(), 2)?,
             "triggerprice": format_fixed_exact(trigger.value(), 2)?,
@@ -704,8 +704,8 @@ impl BrokerExecutor for AngelOneExecutor {
                     product: row
                         .get("producttype")
                         .and_then(Value::as_str)
-                        .and_then(ProductType::from_angelone)
-                        .unwrap_or(ProductType::CncDelivery),
+                        .and_then(Product::from_angelone)
+                        .unwrap_or(Product::Delivery),
                     side,
                     quantity: abs_quantity,
                     average_price,

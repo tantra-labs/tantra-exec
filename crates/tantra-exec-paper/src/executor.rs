@@ -18,7 +18,7 @@ use tantra_core::{
 };
 use tantra_exec_core::{
     BasketMarginEstimate, BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition,
-    OrderSnapshot, OrderTag, PositionSide, ProductType,
+    OrderSnapshot, OrderTag, PositionSide, Product,
 };
 
 use crate::lifecycle::OrderState;
@@ -214,7 +214,7 @@ impl BrokerExecutor for PaperExchangeExecutor {
                 price: working.order_type.limit_price(),
                 trigger_price: working.order_type.trigger_price(),
                 status: map_state(working.state),
-                product: Some(ProductType::CncDelivery),
+                product: Some(Product::Delivery),
                 timestamp: working.submitted_ts,
             });
         }
@@ -235,7 +235,7 @@ impl BrokerExecutor for PaperExchangeExecutor {
             let last_price = exchange.last_price(instrument);
             positions.push(BrokerPosition {
                 instrument: instrument.clone(),
-                product: ProductType::CncDelivery,
+                product: Product::Delivery,
                 side,
                 quantity: Quantity::try_new(qty.abs()).unwrap_or(Quantity::ZERO),
                 average_price: last_price.unwrap_or(Price::ZERO),

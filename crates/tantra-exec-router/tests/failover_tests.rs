@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use chrono::{Duration as ChronoDuration, Utc};
-use tantra_exec_core::{BrokerError, ProductType};
+use tantra_exec_core::{BrokerError, Product};
 use tantra_exec_router::{BrokerCostModel, CircuitState, ResilientRouter, RoutePolicy, SorConfig};
 
 mod common;
@@ -64,7 +64,7 @@ async fn transport_failure_fails_over_to_secondary() {
         .unwrap();
 
     let routed = router
-        .route_order(delivery_request(1), ProductType::CncDelivery, Utc::now())
+        .route_order(delivery_request(1), Product::Delivery, Utc::now())
         .await
         .unwrap();
     assert_eq!(routed.broker, "flat-access", "failover to the secondary");
@@ -93,7 +93,7 @@ async fn timeout_is_failover_eligible() {
         .unwrap();
 
     let routed = router
-        .route_order(delivery_request(1), ProductType::CncDelivery, Utc::now())
+        .route_order(delivery_request(1), Product::Delivery, Utc::now())
         .await
         .unwrap();
     assert_eq!(routed.broker, "flat-access", "timeout is failover-eligible");
@@ -131,7 +131,7 @@ async fn outcome_unknown_never_fails_over_or_trips_breaker() {
         let req = delivery_request(1);
         let cid = req.client_order_id;
         let err = router
-            .route_order(req, ProductType::CncDelivery, now)
+            .route_order(req, Product::Delivery, now)
             .await
             .unwrap_err();
         match err {
@@ -188,7 +188,7 @@ async fn outcome_unknown_reconciles_existing_order_from_order_book() {
     let req = delivery_request(1);
     let cid = req.client_order_id;
     let routed = router
-        .route_order(req, ProductType::CncDelivery, Utc::now())
+        .route_order(req, Product::Delivery, Utc::now())
         .await
         .expect("reconciled via order book lookup");
     assert_eq!(routed.broker, "zero-delivery");
@@ -230,7 +230,7 @@ async fn broker_rejection_never_fails_over() {
         .unwrap();
 
     let result = router
-        .route_order(delivery_request(1), ProductType::CncDelivery, Utc::now())
+        .route_order(delivery_request(1), Product::Delivery, Utc::now())
         .await;
     match result {
         Err(BrokerError::Rejected(reason)) => assert!(
@@ -278,7 +278,7 @@ async fn zero_hop_budget_surfaces_the_transport_error_directly() {
         .unwrap();
 
     let result = router
-        .route_order(delivery_request(1), ProductType::CncDelivery, Utc::now())
+        .route_order(delivery_request(1), Product::Delivery, Utc::now())
         .await;
     assert!(
         matches!(result, Err(BrokerError::Transport(_))),
@@ -315,7 +315,7 @@ async fn three_consecutive_transport_failures_trip_the_breaker() {
     let now = Utc::now();
     for index in 0..3 {
         let routed = router
-            .route_order(delivery_request(1), ProductType::CncDelivery, now)
+            .route_order(delivery_request(1), Product::Delivery, now)
             .await
             .unwrap();
         assert_eq!(
@@ -337,7 +337,7 @@ async fn three_consecutive_transport_failures_trip_the_breaker() {
     // Open breaker shortens the chain: the 4th request never touches the
     // primary at all.
     let routed = router
-        .route_order(delivery_request(1), ProductType::CncDelivery, now)
+        .route_order(delivery_request(1), Product::Delivery, now)
         .await
         .unwrap();
     assert_eq!(routed.broker, "flat-access");
@@ -381,7 +381,7 @@ async fn halfopen_recovery_through_the_router() {
     let now = Utc::now();
     for _ in 0..3 {
         router
-            .route_order(delivery_request(1), ProductType::CncDelivery, now)
+            .route_order(delivery_request(1), Product::Delivery, now)
             .await
             .unwrap();
     }
@@ -398,7 +398,7 @@ async fn halfopen_recovery_through_the_router() {
     // After the cooldown the breaker HalfOpen-probes with the 4th order.
     let later = now + ChronoDuration::seconds(31);
     let routed = router
-        .route_order(delivery_request(1), ProductType::CncDelivery, later)
+        .route_order(delivery_request(1), Product::Delivery, later)
         .await
         .unwrap();
     assert_eq!(
@@ -423,7 +423,7 @@ async fn modify_and_cancel_target_the_owning_account() {
     accounts(&router);
 
     let routed = router
-        .route_order(delivery_request(1), ProductType::CncDelivery, Utc::now())
+        .route_order(delivery_request(1), Product::Delivery, Utc::now())
         .await
         .unwrap();
 

@@ -20,7 +20,8 @@ use crate::decimal::quantity_to_u32_exact;
 use crate::error::BrokerError;
 use crate::margin::BasketMarginEstimate;
 use crate::tag::OrderTag;
-use crate::types::{BrokerHealth, BrokerMargins, BrokerPosition, OrderSnapshot, ProductType};
+use crate::types::{BrokerHealth, BrokerMargins, BrokerPosition, OrderSnapshot};
+use tantra_core::Product;
 
 /// Gateway contract for native iceberg legging: `display` must divide the
 /// parent quantity exactly into 2..=50 legs (Kite Connect v3 documented caps).
@@ -576,7 +577,7 @@ impl<E: BrokerExecutor> BrokerExecutor for RiskGatedExecutor<E> {
 #[derive(Debug, Clone)]
 struct MockOrderState {
     request: OrderRequest,
-    product: ProductType,
+    product: Product,
     status: OrderStatus,
     filled_quantity: Quantity,
 }
@@ -743,7 +744,7 @@ impl BrokerExecutor for MockBrokerExecutor {
             order_id,
             MockOrderState {
                 request: req,
-                product: ProductType::CncDelivery,
+                product: Product::Delivery,
                 status: initial_status,
                 filled_quantity,
             },

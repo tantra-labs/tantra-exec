@@ -11,8 +11,8 @@ use tantra_core::{
     Exchange, InstrumentId, OrderRequest, OrderSide, OrderType, Price, Quantity, TimeInForce,
 };
 use tantra_exec_angelone::build_order_payload;
+use tantra_exec_core::Product;
 use tantra_exec_core::tag::{ANGELONE_TAG_MAX_LEN, DecodedOrderTag, OrderTag};
-use tantra_exec_core::types::ProductType;
 
 fn request(order_type: OrderType) -> OrderRequest {
     let instrument = InstrumentId::try_new(Exchange::Nse, "RELIANCE")
@@ -42,7 +42,7 @@ fn market_order_payload() {
         Quantity::from_u64(25),
         "ALGO-1",
     );
-    let payload = build_order_payload(&req, ProductType::CncDelivery).unwrap();
+    let payload = build_order_payload(&req, Product::Delivery).unwrap();
     assert_eq!(payload["variety"], "NORMAL");
     assert_eq!(payload["tradingsymbol"], "RELIANCE");
     assert_eq!(payload["symboltoken"], "2885");
@@ -68,7 +68,7 @@ fn market_order_payload() {
 #[test]
 fn limit_order_payload_exact_price() {
     let order = request(OrderType::Limit(Price::from_rupees("1450.50").unwrap()));
-    let payload = build_order_payload(&order, ProductType::CncDelivery).unwrap();
+    let payload = build_order_payload(&order, Product::Delivery).unwrap();
     assert_eq!(payload["ordertype"], "LIMIT");
     // Exact 2-scale decimal string — never a float.
     assert_eq!(payload["price"], "1450.50");
@@ -78,7 +78,7 @@ fn limit_order_payload_exact_price() {
 #[test]
 fn stop_loss_payload_exact_trigger() {
     let order = request(OrderType::StopLoss(Price::from_rupees("1440.25").unwrap()));
-    let payload = build_order_payload(&order, ProductType::MisIntraday).unwrap();
+    let payload = build_order_payload(&order, Product::Intraday).unwrap();
     assert_eq!(payload["ordertype"], "STOPLOSS_MARKET");
     assert_eq!(payload["price"], "0.00");
     assert_eq!(payload["triggerprice"], "1440.25");
@@ -91,7 +91,7 @@ fn stop_limit_payload_exact_trigger_and_limit() {
         trigger: Price::from_rupees("1440.25").unwrap(),
         limit: Price::from_rupees("1451.00").unwrap(),
     });
-    let payload = build_order_payload(&order, ProductType::CncDelivery).unwrap();
+    let payload = build_order_payload(&order, Product::Delivery).unwrap();
     assert_eq!(payload["ordertype"], "STOPLOSS_LIMIT");
     assert_eq!(payload["price"], "1451.00");
     assert_eq!(payload["triggerprice"], "1440.25");
@@ -102,7 +102,7 @@ fn sell_side_and_ioc_duration() {
     let mut order = request(OrderType::Limit(Price::from_rupees("100.00").unwrap()));
     order.side = OrderSide::Sell;
     order.tif = TimeInForce::Ioc;
-    let payload = build_order_payload(&order, ProductType::MtfMargin).unwrap();
+    let payload = build_order_payload(&order, Product::Mtf).unwrap();
     assert_eq!(payload["transactiontype"], "SELL");
     assert_eq!(payload["duration"], "IOC");
     assert_eq!(payload["producttype"], "MTF");
@@ -120,7 +120,7 @@ fn symboltoken_falls_back_to_symbol_and_always_tags_client_order_id() {
         String::new(),
     );
     let cid = order.client_order_id.as_uuid();
-    let payload = build_order_payload(&order, ProductType::CncDelivery).unwrap();
+    let payload = build_order_payload(&order, Product::Delivery).unwrap();
     assert_eq!(payload["symboltoken"], "NIFTY24DEC24000CE");
     // Empty algo_id still carries client_order_id tag for idempotent reconciliation.
     let wire_tag = payload.get("tag").and_then(|v| v.as_str()).unwrap();

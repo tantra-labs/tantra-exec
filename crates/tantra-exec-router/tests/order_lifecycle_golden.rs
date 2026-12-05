@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use common::{MockBroker, Script};
 use serde_json::Value;
 use tantra_core::{OrderRequest, OrderStatus, Quantity};
-use tantra_exec_core::{BrokerExecutor, OrderSnapshot, OrderTag, ProductType};
+use tantra_exec_core::{BrokerExecutor, OrderSnapshot, OrderTag, Product};
 use tantra_exec_router::{BrokerCostModel, ResilientRouter, SorConfig};
 
 const FIXTURE: &str = include_str!(concat!(
@@ -78,7 +78,7 @@ async fn outcome_unknown_recovers_from_book_without_failover() {
         .unwrap();
 
     let ack = router
-        .route_order(req, ProductType::CncDelivery, ts)
+        .route_order(req, Product::Delivery, ts)
         .await
         .unwrap();
     assert_eq!(ack.ack.order_id, fx["broker_order_id"].as_str().unwrap());

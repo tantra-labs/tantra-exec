@@ -2,13 +2,13 @@
 //!
 //! Canonical broker execution interfaces for the व्यापार (tantra-exec) subsystem:
 //! exact-decimal domain types, the `BrokerExecutor` trait v2, push-based
-//! [`ExecutionStream`], the canonical Indian [`ProductType`] taxonomy, and the
+//! [`ExecutionStream`], the canonical Indian [`Product`] taxonomy, and the
 //! prioritized [`TokenBucketRateLimiter`] queue used to shield every broker
 //! adapter from HTTP 429 bans.
 //!
 //! # Module map
 //! - [`bracket`] — bracket-order (SL / multi-target / trailing-stop) contract & tracker
-//! - [`types`] — [`ProductType`], broker health, order snapshots, positions, margins
+//! - [`types`] — [`Product`], broker health, order snapshots, positions, margins
 //! - [`tag`] — shared idempotent wire correlation [`OrderTag`] codec & registry
 //! - [`executor`] — [`BrokerExecutor`] trait v2, [`RiskGatedExecutor`], mock adapter
 //! - [`stream`] — [`ExecutionStream`] push trait + channel transport
@@ -62,13 +62,13 @@ pub use tag::{
     UPSTOX_TAG_MAX_LEN,
 };
 pub use types::{
-    BrokerHealth, BrokerMargins, BrokerPosition, OrderSnapshot, PositionSide, ProductType,
+    BrokerHealth, BrokerMargins, BrokerPosition, OrderSnapshot, PositionSide, ProductCodes,
 };
 pub use wiring::{BrokerEnumMap, OrderTypeKind};
 
 // Canonical domain re-exports (unified strictly on tantra-core).
 pub use tantra_core::{
     Exchange, FillReport, InstrumentId, Money, OrderAck, OrderRequest, OrderSide, OrderStatus,
-    OrderType, Price, PriceBand, Quantity, TimeInForce,
+    OrderType, Price, PriceBand, Product, Quantity, TimeInForce,
 };
 pub use tantra_risk::{RiskEngine, RiskRefusal};

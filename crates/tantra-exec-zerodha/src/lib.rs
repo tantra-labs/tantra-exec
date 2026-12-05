@@ -44,8 +44,8 @@ use tantra_exec_core::decimal::{format_fixed_exact, quantity_to_u32_exact};
 use tantra_exec_core::wire;
 use tantra_exec_core::{
     BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition, BrokerRateCatalog,
-    DecodedOrderTag, IcebergOrderExecutor, OrderSnapshot, OrderTag, PositionSide, ProductType,
-    RateLimitedBroker,
+    DecodedOrderTag, IcebergOrderExecutor, OrderSnapshot, OrderTag, PositionSide, Product,
+    ProductCodes, RateLimitedBroker,
 };
 
 /// Zerodha Kite Connect execution adapter.
@@ -57,7 +57,7 @@ pub struct ZerodhaExecutor {
     /// Base URL (configurable for testing)
     pub base_url: String,
     /// Default product used when an order carries no explicit taxonomy choice
-    pub product: ProductType,
+    pub product: Product,
     client: reqwest::Client,
 }
 
@@ -83,7 +83,7 @@ impl ZerodhaExecutor {
             api_key: api_key.into(),
             access_token: tantra_core::SecretString::new(access_token),
             base_url: base_url.into(),
-            product: ProductType::CncDelivery,
+            product: Product::Delivery,
             client: reqwest::Client::builder()
                 .timeout(Self::REQUEST_TIMEOUT)
                 .build()
@@ -92,7 +92,7 @@ impl ZerodhaExecutor {
     }
 
     /// Override the default product taxonomy for orders placed through this adapter.
-    pub fn with_product(mut self, product: ProductType) -> Self {
+    pub fn with_product(mut self, product: Product) -> Self {
         self.product = product;
         self
     }
@@ -133,7 +133,7 @@ impl ZerodhaExecutor {
     /// integral share counts. Misaligned values are rejected, never rounded.
     pub fn build_order_payload(
         req: &OrderRequest,
-        product: ProductType,
+        product: Product,
     ) -> Result<HashMap<&'static str, String>, BrokerError> {
         let quantity = quantity_to_u32_exact(req.quantity.value())?;
 
@@ -166,7 +166,7 @@ impl ZerodhaExecutor {
         }
 
         form.insert("quantity", quantity.to_string());
-        form.insert("product", product.zerodha().to_string());
+        form.insert("product", product.require_token("zerodha")?.to_string());
 
         let validity = match req.tif {
             TimeInForce::Day => "DAY",
@@ -185,7 +185,7 @@ impl ZerodhaExecutor {
     /// exact decimal prices (never routed through floating point).
     pub fn build_basket_margin_body(
         orders: &[OrderRequest],
-        product: ProductType,
+        product: Product,
     ) -> Result<String, BrokerError> {
         if orders.is_empty() {
             return Err(BrokerError::InvalidRequest(
@@ -361,8 +361,8 @@ struct UserProfile {
 
 /// Map the Kite margin product token to the canonical taxonomy, defaulting
 /// unmapped tokens (`BO` verkettet specials, carry products) to CNC delivery.
-fn kite_product_or_default(token: &str) -> ProductType {
-    ProductType::from_zerodha(token).unwrap_or(ProductType::CncDelivery)
+fn kite_product_or_default(token: &str) -> Product {
+    Product::from_zerodha(token).unwrap_or(Product::Delivery)
 }
 
 fn latency_millis(d: Duration) -> Decimal {
@@ -512,7 +512,7 @@ impl BrokerExecutor for ZerodhaExecutor {
                     price: o.price.and_then(|v| wire::price_from_json(&v)),
                     trigger_price: o.trigger_price.and_then(|v| wire::price_from_json(&v)),
                     status: mapping::order_status(&o.status),
-                    product: ProductType::from_zerodha(&o.product),
+                    product: Product::from_zerodha(&o.product),
                     timestamp: o
                         .order_timestamp
                         .as_deref()
@@ -706,7 +706,7 @@ enum KiteBody {
 impl ZerodhaExecutor {
     pub fn build_iceberg_payload(
         req: &OrderRequest,
-        product: ProductType,
+        product: Product,
         display_quantity: Quantity,
     ) -> Result<HashMap<&'static str, String>, BrokerError> {
         let mut form = Self::build_order_payload(req, product)?;

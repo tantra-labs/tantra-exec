@@ -1,7 +1,7 @@
 //! CDSL eDIS demat-delivery authorization pipeline.
 //!
 //! SEBI requires CDSL eDIS authorization (TPIN-based) before equity delivery
-//! (`CncDelivery`) sells. The [`EdisPreAuthorizer`] batches the day's
+//! (`Delivery`) sells. The [`EdisPreAuthorizer`] batches the day's
 //! authorized holdings in the pre-market window so intraday sells never block
 //! on TPIN entry during high-speed market hours.
 

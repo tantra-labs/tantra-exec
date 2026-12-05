@@ -12,7 +12,7 @@ use serde_json::json;
 use tantra_core::{Exchange, InstrumentId, OrderRequest, OrderSide, OrderType, Price, Quantity};
 use tantra_exec_core::tag::OrderTag;
 use tantra_exec_core::validate_native_legs;
-use tantra_exec_core::{BrokerError, IcebergOrderExecutor, ProductType};
+use tantra_exec_core::{BrokerError, IcebergOrderExecutor, Product};
 use tantra_exec_zerodha::ZerodhaExecutor;
 
 type Logged = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
@@ -51,8 +51,8 @@ async fn native_iceberg_posts_iceberg_variety_with_metered_legs() {
         .with_state(logged.clone()),
     );
     let base = spawn_mock(app).await;
-    let executor = ZerodhaExecutor::with_base_url("key-m3", "tok-m3", &base)
-        .with_product(ProductType::CncDelivery);
+    let executor =
+        ZerodhaExecutor::with_base_url("key-m3", "tok-m3", &base).with_product(Product::Delivery);
 
     let parent = nifty_parent();
     let expected_tag = OrderTag::from_request(&parent).wire_tag_20();

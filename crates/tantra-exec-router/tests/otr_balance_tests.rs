@@ -4,7 +4,7 @@
 
 use chrono::Utc;
 use tantra_core::Price;
-use tantra_exec_core::ProductType;
+use tantra_exec_core::Product;
 use tantra_exec_router::{
     BrokerCostModel, OtrBalanceConfig, ResilientRouter, RoutePolicy, SorConfig,
 };
@@ -57,18 +57,18 @@ async fn saturated_account_is_routed_around() {
     // hits the ceiling; enforcement armed past 25 operations.
     for _ in 0..50 {
         router
-            .route_order(delivery_request(1), ProductType::CncDelivery, Utc::now())
+            .route_order(delivery_request(1), Product::Delivery, Utc::now())
             .await
             .unwrap();
     }
     let next = router
-        .route_order(delivery_request(1), ProductType::CncDelivery, Utc::now())
+        .route_order(delivery_request(1), Product::Delivery, Utc::now())
         .await
         .unwrap();
     assert_eq!(next.broker, "fresh", "saturated `busy` routed around");
 
     let order = router
-        .plan_route(&delivery_request(1), ProductType::CncDelivery, Utc::now())
+        .plan_route(&delivery_request(1), Product::Delivery, Utc::now())
         .unwrap();
     assert_eq!(order, ["fresh"], "only `fresh` remains OTR-eligible");
 
@@ -77,7 +77,7 @@ async fn saturated_account_is_routed_around() {
     assert!(router.record_fill("busy"));
     assert!(router.record_fill("busy"));
     let order = router
-        .plan_route(&delivery_request(1), ProductType::CncDelivery, Utc::now())
+        .plan_route(&delivery_request(1), Product::Delivery, Utc::now())
         .unwrap();
     assert_eq!(
         order,
@@ -95,12 +95,12 @@ async fn cold_start_protection_before_enforcement_arms() {
 
     for _ in 0..10 {
         router
-            .route_order(delivery_request(1), ProductType::CncDelivery, Utc::now())
+            .route_order(delivery_request(1), Product::Delivery, Utc::now())
             .await
             .unwrap();
     }
     let order = router
-        .plan_route(&delivery_request(1), ProductType::CncDelivery, Utc::now())
+        .plan_route(&delivery_request(1), Product::Delivery, Utc::now())
         .unwrap();
     assert_eq!(
         order.len(),
@@ -111,12 +111,12 @@ async fn cold_start_protection_before_enforcement_arms() {
     // Past 25 actions the ceiling enforces for real.
     for _ in 0..25 {
         router
-            .route_order(delivery_request(1), ProductType::CncDelivery, Utc::now())
+            .route_order(delivery_request(1), Product::Delivery, Utc::now())
             .await
             .unwrap();
     }
     let order = router
-        .plan_route(&delivery_request(1), ProductType::CncDelivery, Utc::now())
+        .plan_route(&delivery_request(1), Product::Delivery, Utc::now())
         .unwrap();
     assert_eq!(
         order,
@@ -131,7 +131,7 @@ async fn modifications_and_cancellations_count_toward_otr() {
     two_accounts(&router);
 
     let routed = router
-        .route_order(delivery_request(1), ProductType::CncDelivery, Utc::now())
+        .route_order(delivery_request(1), Product::Delivery, Utc::now())
         .await
         .unwrap();
 
@@ -179,7 +179,7 @@ async fn fills_credit_the_owning_account_via_order_id() {
     two_accounts(&router);
 
     let routed = router
-        .route_order(delivery_request(1), ProductType::CncDelivery, Utc::now())
+        .route_order(delivery_request(1), Product::Delivery, Utc::now())
         .await
         .unwrap();
     assert!(

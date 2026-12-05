@@ -10,98 +10,111 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use tantra_core::{InstrumentId, Money, OrderSide, OrderStatus, OrderType, Price, Quantity};
+use tantra_core::{
+    InstrumentId, Money, OrderSide, OrderStatus, OrderType, Price, Product, Quantity,
+};
 
 use crate::tag::DecodedOrderTag;
 
-/// Canonical Indian product taxonomy mapped to broker-specific wire tokens.
+/// Broker wire-token mapping for the canonical [`Product`] (anti-corruption layer).
 ///
-/// SEBI/exchange margining rules vary per product: customers trade equity
-/// delivery (`CncDelivery`), margin intraday (`MisIntraday`), F&O overnight
-/// margin (`NrmlDerivative`) or Margin Trading Facility (`MtfMargin`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ProductType {
-    /// Cash & Carry / Demat Delivery (Zerodha: CNC, Upstox: D, Angel: DELIVERY)
-    CncDelivery,
-    /// Margin Intraday Square-off (Zerodha: MIS, Upstox: I, Angel: INTRADAY)
-    MisIntraday,
-    /// Normal F&O Overnight Margin (Zerodha: NRML, Upstox: M, Angel: CARRYFORWARD)
-    NrmlDerivative,
-    /// Margin Trading Facility (Zerodha: MTF, Upstox: MTF, Angel: MTF)
-    MtfMargin,
+/// The taxonomy itself lives in `tantra-core` (workspace gap 0014); only the
+/// per-broker tokens (Zerodha CNC/MIS/NRML/MTF, Upstox D/I/M/MTF, Angel One
+/// DELIVERY/INTRADAY/CARRYFORWARD/MTF) belong here. Cover and bracket orders
+/// have no plain product token: they are order varieties, so the mapping is
+/// lossless-or-`None` rather than silently degraded.
+pub trait ProductCodes: Sized + std::fmt::Debug + Copy {
+    /// Zerodha Kite Connect v3 product code.
+    fn zerodha(self) -> Option<&'static str>;
+    /// Upstox v2 product code.
+    fn upstox(self) -> Option<&'static str>;
+    /// Angel One SmartAPI product code.
+    fn angelone(self) -> Option<&'static str>;
+    /// Broker token for the given adapter name ("zerodha", "upstox", "angelone").
+    fn broker_token(self, broker: &str) -> Option<&'static str>;
+    /// Broker token, or a typed rejection when the broker has no lossless mapping
+    /// (cover/bracket orders are order varieties, not products).
+    fn require_token(self, broker: &str) -> Result<&'static str, crate::error::BrokerError> {
+        self.broker_token(broker).ok_or_else(|| {
+            crate::error::BrokerError::Rejected(format!(
+                "product {self:?} has no {broker} product code"
+            ))
+        })
+    }
+    /// Parse a Zerodha product token.
+    fn from_zerodha(token: &str) -> Option<Self>;
+    /// Parse an Upstox product token.
+    fn from_upstox(token: &str) -> Option<Self>;
+    /// Parse an Angel One product token.
+    fn from_angelone(token: &str) -> Option<Self>;
 }
 
-impl ProductType {
-    /// Zerodha Kite Connect v3 product code.
-    pub fn zerodha(self) -> &'static str {
+impl ProductCodes for Product {
+    fn zerodha(self) -> Option<&'static str> {
         match self {
-            Self::CncDelivery => "CNC",
-            Self::MisIntraday => "MIS",
-            Self::NrmlDerivative => "NRML",
-            Self::MtfMargin => "MTF",
+            Self::Delivery => Some("CNC"),
+            Self::Intraday => Some("MIS"),
+            Self::Normal => Some("NRML"),
+            Self::Mtf => Some("MTF"),
+            Self::CoverOrder | Self::BracketOrder => None,
         }
     }
 
-    /// Upstox v2 product code.
-    pub fn upstox(self) -> &'static str {
+    fn upstox(self) -> Option<&'static str> {
         match self {
-            Self::CncDelivery => "D",
-            Self::MisIntraday => "I",
-            Self::NrmlDerivative => "M",
-            Self::MtfMargin => "MTF",
+            Self::Delivery => Some("D"),
+            Self::Intraday => Some("I"),
+            Self::Normal => Some("M"),
+            Self::Mtf => Some("MTF"),
+            Self::CoverOrder | Self::BracketOrder => None,
         }
     }
 
-    /// Angel One SmartAPI product code.
-    pub fn angelone(self) -> &'static str {
+    fn angelone(self) -> Option<&'static str> {
         match self {
-            Self::CncDelivery => "DELIVERY",
-            Self::MisIntraday => "INTRADAY",
-            Self::NrmlDerivative => "CARRYFORWARD",
-            Self::MtfMargin => "MTF",
+            Self::Delivery => Some("DELIVERY"),
+            Self::Intraday => Some("INTRADAY"),
+            Self::Normal => Some("CARRYFORWARD"),
+            Self::Mtf => Some("MTF"),
+            Self::CoverOrder | Self::BracketOrder => None,
         }
     }
 
-    /// Broker token for the given adapter name ("zerodha", "upstox", "angelone").
-    pub fn broker_token(self, broker: &str) -> Option<&'static str> {
+    fn broker_token(self, broker: &str) -> Option<&'static str> {
         match broker {
-            "zerodha" => Some(self.zerodha()),
-            "upstox" => Some(self.upstox()),
-            "angelone" => Some(self.angelone()),
+            "zerodha" => self.zerodha(),
+            "upstox" => self.upstox(),
+            "angelone" => self.angelone(),
             _ => None,
         }
     }
 
-    /// Parse a Zerodha product token back into the canonical taxonomy.
-    pub fn from_zerodha(token: &str) -> Option<Self> {
+    fn from_zerodha(token: &str) -> Option<Self> {
         match token {
-            "CNC" => Some(Self::CncDelivery),
-            "MIS" => Some(Self::MisIntraday),
-            "NRML" => Some(Self::NrmlDerivative),
-            "MTF" => Some(Self::MtfMargin),
+            "CNC" => Some(Self::Delivery),
+            "MIS" => Some(Self::Intraday),
+            "NRML" => Some(Self::Normal),
+            "MTF" => Some(Self::Mtf),
             _ => None,
         }
     }
 
-    /// Parse an Upstox product token back into the canonical taxonomy.
-    pub fn from_upstox(token: &str) -> Option<Self> {
+    fn from_upstox(token: &str) -> Option<Self> {
         match token {
-            "D" => Some(Self::CncDelivery),
-            "I" => Some(Self::MisIntraday),
-            "M" => Some(Self::NrmlDerivative),
-            "MTF" => Some(Self::MtfMargin),
+            "D" => Some(Self::Delivery),
+            "I" => Some(Self::Intraday),
+            "M" => Some(Self::Normal),
+            "MTF" => Some(Self::Mtf),
             _ => None,
         }
     }
 
-    /// Parse an Angel One product token back into the canonical taxonomy.
-    pub fn from_angelone(token: &str) -> Option<Self> {
+    fn from_angelone(token: &str) -> Option<Self> {
         match token {
-            "DELIVERY" => Some(Self::CncDelivery),
-            "INTRADAY" => Some(Self::MisIntraday),
-            "CARRYFORWARD" => Some(Self::NrmlDerivative),
-            "MTF" => Some(Self::MtfMargin),
+            "DELIVERY" => Some(Self::Delivery),
+            "INTRADAY" => Some(Self::Intraday),
+            "CARRYFORWARD" => Some(Self::Normal),
+            "MTF" => Some(Self::Mtf),
             _ => None,
         }
     }
@@ -178,7 +191,7 @@ pub struct OrderSnapshot {
     /// Lifecycle status
     pub status: OrderStatus,
     /// Indian product taxonomy
-    pub product: Option<ProductType>,
+    pub product: Option<Product>,
     /// Snapshot timestamp
     pub timestamp: DateTime<Utc>,
     /// Broker-reported volume-weighted average price of this order's fills.
@@ -206,7 +219,7 @@ pub struct BrokerPosition {
     /// Traded instrument
     pub instrument: InstrumentId,
     /// Indian product taxonomy
-    pub product: ProductType,
+    pub product: Product,
     /// Direction of the net exposure
     pub side: PositionSide,
     /// Unsigned net quantity

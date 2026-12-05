@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use tantra_exec_core::{BrokerError, ProductType};
+use tantra_exec_core::{BrokerError, Product};
 use tantra_exec_router::{BrokerCostModel, ResilientRouter, RoutePolicy, SorConfig};
 
 mod common;
@@ -62,7 +62,7 @@ async fn delivery_orders_route_to_zero_brokerage() {
         .unwrap();
 
     let routed = router
-        .route_order(delivery_request(100), ProductType::CncDelivery, Utc::now())
+        .route_order(delivery_request(100), Product::Delivery, Utc::now())
         .await
         .unwrap();
     assert_eq!(
@@ -95,7 +95,7 @@ async fn intraday_orders_route_to_flat_fee() {
         .unwrap();
 
     let routed = router
-        .route_order(intraday_request(100), ProductType::MisIntraday, Utc::now())
+        .route_order(intraday_request(100), Product::Intraday, Utc::now())
         .await
         .unwrap();
     assert_eq!(
@@ -125,7 +125,7 @@ async fn pinned_policy_routes_to_named_account_first() {
         .unwrap();
 
     let routed = router
-        .route_order(delivery_request(10), ProductType::CncDelivery, Utc::now())
+        .route_order(delivery_request(10), Product::Delivery, Utc::now())
         .await
         .unwrap();
     assert_eq!(
@@ -146,7 +146,7 @@ async fn unregistered_pinned_account_falls_through_to_others() {
         .unwrap();
 
     let routed = router
-        .route_order(delivery_request(10), ProductType::CncDelivery, Utc::now())
+        .route_order(delivery_request(10), Product::Delivery, Utc::now())
         .await
         .unwrap();
     assert_eq!(
@@ -187,7 +187,7 @@ async fn lowest_latency_discovers_the_fast_account_and_sticks() {
     let req = delivery_request(1);
 
     let first = router
-        .route_order(req.clone(), ProductType::CncDelivery, now)
+        .route_order(req.clone(), Product::Delivery, now)
         .await
         .unwrap();
     assert_eq!(
@@ -196,13 +196,13 @@ async fn lowest_latency_discovers_the_fast_account_and_sticks() {
     );
 
     let second = router
-        .route_order(req.clone(), ProductType::CncDelivery, now)
+        .route_order(req.clone(), Product::Delivery, now)
         .await
         .unwrap();
     assert_eq!(second.broker, "beta", "next unsampled account is probed");
 
     let third = router
-        .route_order(req.clone(), ProductType::CncDelivery, now)
+        .route_order(req.clone(), Product::Delivery, now)
         .await
         .unwrap();
     assert_eq!(
@@ -212,7 +212,7 @@ async fn lowest_latency_discovers_the_fast_account_and_sticks() {
 
     assert_eq!(
         router
-            .route_order(req, ProductType::CncDelivery, now)
+            .route_order(req, Product::Delivery, now)
             .await
             .unwrap()
             .broker,
@@ -242,9 +242,7 @@ async fn sor_decision_latency_budget() {
     let req = delivery_request(10);
     let started = Instant::now();
     for _ in 0..500 {
-        let order = router
-            .plan_route(&req, ProductType::CncDelivery, now)
-            .unwrap();
+        let order = router.plan_route(&req, Product::Delivery, now).unwrap();
         assert_eq!(order.len(), 3);
     }
     let average = started.elapsed() / 500;

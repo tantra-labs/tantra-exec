@@ -6,7 +6,7 @@
 
 use tantra_core::{Exchange, OrderSide, OrderStatus, OrderType, Price};
 use tantra_exec_angelone::mapping;
-use tantra_exec_core::types::ProductType;
+use tantra_exec_core::{Product, ProductCodes};
 
 #[test]
 fn order_status_tokens() {
@@ -105,13 +105,13 @@ fn order_type_never_fabricates_missing_prices() {
 #[test]
 fn product_type_round_trip() {
     for (token, product) in [
-        ("DELIVERY", ProductType::CncDelivery),
-        ("INTRADAY", ProductType::MisIntraday),
-        ("CARRYFORWARD", ProductType::NrmlDerivative),
-        ("MTF", ProductType::MtfMargin),
+        ("DELIVERY", Product::Delivery),
+        ("INTRADAY", Product::Intraday),
+        ("CARRYFORWARD", Product::Normal),
+        ("MTF", Product::Mtf),
     ] {
-        assert_eq!(ProductType::from_angelone(token), Some(product));
-        assert_eq!(product.angelone(), token);
+        assert_eq!(Product::from_angelone(token), Some(product));
+        assert_eq!(product.angelone(), Some(token));
     }
-    assert_eq!(ProductType::from_angelone("BOGUS"), None);
+    assert_eq!(Product::from_angelone("BOGUS"), None);
 }

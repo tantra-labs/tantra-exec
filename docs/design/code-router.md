@@ -57,7 +57,7 @@ account); failover only applies to new orders.
 
 | Variant | Behavior |
 |---------|----------|
-| `ZeroDelivery { intraday_bps }` | Zero brokerage on `CncDelivery`; `notional × bps / 10_000` otherwise |
+| `ZeroDelivery { intraday_bps }` | Zero brokerage on `Product::Delivery`; `notional × bps / 10_000` otherwise |
 | `FlatFee { fee }` | Constant per-order INR fee (direct-access brokers) |
 | `PercentOfNotional { bps }` | `notional × bps / 10_000` for every product |
 

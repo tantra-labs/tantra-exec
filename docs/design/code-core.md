@@ -10,7 +10,7 @@ helpers, table-driven wire-token mapping, error taxonomy, and telemetry.
 |--------|---------|
 | `executor.rs` | `BrokerExecutor` trait v2, `IcebergOrderExecutor`, `RiskGatedExecutor`, `MockBrokerExecutor`, `validate_native_legs` |
 | `stream.rs` | `ExecutionStream` push trait, `BrokerExecutionEvent` taxonomy, `ExecutionEventSink` / `ChannelExecutionStream` |
-| `types.rs` | `ProductType` taxonomy, `BrokerHealth`, `OrderSnapshot`, `BrokerPosition`, `BrokerMargins`, `PositionSide` |
+| `types.rs` | `ProductCodes` (broker tokens for core `Product`), `BrokerHealth`, `OrderSnapshot`, `BrokerPosition`, `BrokerMargins`, `PositionSide` |
 | `ratelimit.rs` | `RequestPriority`, `TokenBucketRateLimiter`, `BrokerRateCatalog`, `RateLimitedBroker` (see `code-ratelimit.md`) |
 | `wire.rs` | Exact JSON → `Decimal`/`Price`/`Quantity` decoding; IST timestamp parsing |
 | `decimal.rs` | `format_fixed_exact`, `quantity_to_u32_exact` (no rounding, ever) |
@@ -101,18 +101,18 @@ pub enum BrokerExecutionEvent {
 `ExecutionEventSink` (async `send` + sync `try_send` for webhook handlers).
 `BrokerExecutionEvent::order_id()` recovers the broker order id.
 
-## `ProductType` Taxonomy & Wire Tokens
+## `Product` Taxonomy & Wire Tokens (`ProductCodes`)
 
-Canonical Indian product taxonomy with per-broker tokens and reverse parsers:
+Canonical `tantra_core::Product` (gap 0014) with per-broker tokens and reverse parsers:
 
 | Canonical | Zerodha | Upstox | Angel One |
 |-----------|---------|--------|-----------|
-| `CncDelivery` | `CNC` | `D` | `DELIVERY` |
-| `MisIntraday` | `MIS` | `I` | `INTRADAY` |
-| `NrmlDerivative` | `NRML` | `M` | `CARRYFORWARD` |
-| `MtfMargin` | `MTF` | `MTF` | `MTF` |
+| `Delivery` | `CNC` | `D` | `DELIVERY` |
+| `Intraday` | `MIS` | `I` | `INTRADAY` |
+| `Normal` | `NRML` | `M` | `CARRYFORWARD` |
+| `Mtf` | `MTF` | `MTF` | `MTF` |
 
-`ProductType::broker_token(name)` / `from_zerodha` / `from_upstox` /
+`Product::broker_token(name)` (`Option`; cover/bracket have no token, `require_token` rejects) / `from_zerodha` / `from_upstox` /
 `from_angelone` perform the mapping.
 
 ## Exact Wire Handling

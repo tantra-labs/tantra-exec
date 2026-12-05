@@ -23,7 +23,7 @@ use tantra_core::{
     Exchange, InstrumentId, OrderRequest, OrderSide, OrderStatus, OrderType, Price, Quantity,
 };
 use tantra_exec_core::tag::OrderTag;
-use tantra_exec_core::{BrokerError, BrokerExecutor, PositionSide, ProductType};
+use tantra_exec_core::{BrokerError, BrokerExecutor, PositionSide, Product};
 use tantra_exec_zerodha::ZerodhaExecutor;
 
 type Logged = Arc<Mutex<Vec<(String, Value)>>>;
@@ -52,8 +52,8 @@ async fn place_order_posts_exact_form_and_maps_ack() {
         )
         .with_state(logged.clone());
     let base = spawn_mock(app).await;
-    let executor = ZerodhaExecutor::with_base_url("key-1", "tok-1", &base)
-        .with_product(ProductType::MisIntraday);
+    let executor =
+        ZerodhaExecutor::with_base_url("key-1", "tok-1", &base).with_product(Product::Intraday);
 
     let req = OrderRequest::with_id(
         tantra_core::uuid::Uuid::from_u128(1),
