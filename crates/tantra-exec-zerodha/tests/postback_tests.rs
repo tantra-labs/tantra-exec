@@ -1,20 +1,15 @@
-//! Zerodha postback listener contract tests.
+//! Zerodha postback checksum and decode contract tests (listener: postback_listener_tests).
 //!
 //! The checksum formula is the official Kite Connect one — SHA-256 of
 //! `order_id + order_timestamp + api_secret` — and every delivery path is
 //! exercised over real loopback HTTP.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
-use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use tantra_exec_core::{BrokerError, BrokerExecutionEvent, ExecutionStream};
-use tantra_exec_zerodha::{
-    PostbackConfig, PostbackListener, decode_postback_payload, postback_checksum,
-    verify_postback_checksum,
-};
+use tantra_exec_core::{BrokerError, BrokerExecutionEvent};
+use tantra_exec_zerodha::{decode_postback_payload, postback_checksum, verify_postback_checksum};
 
 fn client_uuid() -> uuid::Uuid {
     uuid::Uuid::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0)
@@ -232,90 +227,6 @@ fn decode_accepts_batched_arrays_of_postbacks() {
         events[1],
         BrokerExecutionEvent::OrderCancelled { .. }
     ));
-}
-
-async fn spawn_listener(secret: &str) -> (String, tantra_exec_core::ChannelExecutionStream) {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
-    let config = PostbackConfig::new(addr, secret);
-    let (stream, bound) = PostbackListener::spawn(config).await.expect("bind");
-    (format!("http://{bound}"), stream)
-}
-
-#[tokio::test]
-async fn webhook_delivers_fill_and_forgeries_get_rejected() {
-    let secret = "SECRET";
-    let (base, mut stream) = spawn_listener(secret).await;
-    let client = reqwest::Client::new();
-    let ts = "2022-03-03 09:24:25";
-
-    // Valid COMPLETE postback → 200 and a Fill event.
-    let valid = sample_postback(
-        "COMPLETE",
-        100,
-        postback_checksum(secret, "220303000308932", ts),
-    );
-    let res = client
-        .post(format!("{base}/postback"))
-        .json(&valid)
-        .send()
-        .await
-        .expect("post");
-    assert_eq!(res.status(), StatusCode::OK);
-    let event = tokio::time::timeout(Duration::from_secs(2), stream.next_event())
-        .await
-        .expect("event within timeout")
-        .expect("fill");
-    match event {
-        BrokerExecutionEvent::Fill(fill) => {
-            assert_eq!(fill.order_id, "220303000308932");
-            assert_eq!(fill.quantity.value(), rust_decimal::Decimal::from(100));
-        }
-        other => panic!("expected fill, got {other:?}"),
-    }
-
-    // Forged checksum → 403.
-    let forged = sample_postback(
-        "COMPLETE",
-        50,
-        postback_checksum("EVIL", "220303000308932", ts),
-    );
-    let res = client
-        .post(format!("{base}/postback"))
-        .json(&forged)
-        .send()
-        .await
-        .expect("post");
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
-
-    // Missing checksum → 400.
-    let mut missing = sample_postback("COMPLETE", 10, "x".into());
-    missing.as_object_mut().unwrap().remove("checksum");
-    let res = client
-        .post(format!("{base}/postback"))
-        .json(&missing)
-        .send()
-        .await
-        .expect("post");
-    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-
-    // Garbage body → 400.
-    let res = client
-        .post(format!("{base}/postback"))
-        .body("not json")
-        .header("content-type", "application/json")
-        .send()
-        .await
-        .expect("post");
-    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-
-    // Health route serves.
-    let res = client
-        .get(format!("{base}/health"))
-        .send()
-        .await
-        .expect("health");
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(res.text().await.unwrap(), "ok");
 }
 
 #[test]

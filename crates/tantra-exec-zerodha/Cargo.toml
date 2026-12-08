@@ -7,7 +7,7 @@ description = "Zerodha Kite Connect v3 execution adapter: exact-decimal REST ord
 
 [dependencies]
 async-trait.workspace = true
-axum.workspace = true
+axum = { workspace = true, optional = true }
 chrono.workspace = true
 futures.workspace = true
 reqwest.workspace = true
@@ -22,3 +22,16 @@ uuid.workspace = true
 tantra-core.workspace = true
 tantra-exec-auth.workspace = true
 tantra-exec-core.workspace = true
+
+[features]
+default = []
+# Axum-backed Kite postback webhook server (`PostbackListener`).
+postback-listener = ["dep:axum"]
+
+[dev-dependencies]
+axum.workspace = true
+
+[[test]]
+name = "postback_listener_tests"
+path = "tests/postback_listener_tests.rs"
+required-features = ["postback-listener"]

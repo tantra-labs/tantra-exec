@@ -5,7 +5,8 @@
 //!   [`rust_decimal::Decimal`] decoding of broker JSON (exchange floats never
 //!   reach the domain layer; serde_json's shortest round-trip text keeps
 //!   rupee/paise values exact).
-//! - Postback webhook listener (axum + SHA-256 checksum): [`postback`].
+//! - Postback checksum/decoding (always built); the axum webhook listener
+//!   `PostbackListener` requires the `postback-listener` feature.
 //! - Kite Ticker order-update stream: [`ticker`].
 //!
 //! Kite Connect v3 rate limits (3 order calls/s, 10 general calls/s) are
@@ -14,12 +15,16 @@
 
 pub mod mapping;
 mod postback;
+#[cfg(feature = "postback-listener")]
+mod postback_listener;
 mod ticker;
 
 pub use postback::{
-    KitePostback, PostbackConfig, PostbackListener, decode_postback_payload, postback_checksum,
+    KitePostback, PostbackConfig, decode_postback_payload, postback_checksum,
     verify_postback_checksum,
 };
+#[cfg(feature = "postback-listener")]
+pub use postback_listener::PostbackListener;
 pub use ticker::{
     KiteTickerOrderStream, KiteTickerOrderUpdate, TICKER_WS_URL, TickerConnectConfig,
     parse_order_update_frame, spawn_order_updates, spawn_order_updates_with,
