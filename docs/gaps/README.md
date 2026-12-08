@@ -1,28 +1,29 @@
 # Gaps Index — `tantra-exec`
 
 Per workspace rule `.agents/rules/gap-tracking.md`:
-- **Gaps** (`docs/gaps/XXXX-*.md`) are individual missing features, endpoints, or stubs.
+- **Gaps** (`docs/gaps/XXXX-*.md`) are individual missing features, stubs, or rule violations.
 - **Plans** (`docs/plans/XXXX-*.md`) are collections of gaps or multi-phase architectural features.
 - When a gap is implemented and verified, remove the document from this
   directory and record it in the README "Closed" table below.
 
 ## Active Gaps
 
-| # | Title | Scope | Status |
-|---|-------|-------|--------|
-| [0006](0006-slicer-durable-state-and-clock.md) | TWAP slicer has no durable parent state and reads the wall clock | high — design review 2026-11 | open |
-| [0008](0008-session-token-lifecycle.md) | Executors hold a static access token; no refresh or daily expiry handling | high — design review 2026-11 | open |
-| [0009](0009-audit-wal-integrity.md) | Audit WAL hash does not bind order fields; torn tail blocks reopen; not wired into runtime | high — design review 2026-11 | open |
-| [0010](0010-rate-limiter-design.md) | Rate limiter: one bucket per broker, per process, hard-wired clock | medium — design review 2026-11 | open |
-| [0011](0011-order-normalisation-tick-lot-validity.md) | Order mapping: no tick/lot rounding, GTC mis-mapped, algo id unvalidated | medium — design review 2026-11 | open |
-| [0014](0014-paper-span-margin-model.md) | Paper exchange has no SPAN/exposure margin model: basket margin refuses short-opening legs | medium — follow-up to plan `0005` | open |
-| [0016](0016-vault-secret-manager-credential-store.md) | No Vault / cloud secret-manager `CredentialStore` (env `_FILE`, file and encrypted session stores exist) | low — split from 0012 | open |
-| [0017](0017-slicer-freeze-catalog-duplicates-risk-gate.md) | Slicer `FreezeLimitCatalog` duplicates the risk gate's `freeze_limits` | medium — root gap 0013 leftover | open |
+| # | Title | Area |
+|---|---|---|
+| [0018](0018-paper-crate-dependency-trim.md) | `tantra-exec-paper` still depends on `tantra-risk`, `tantra-ledger`, `tantra-research`; evaluate removing the ledger edge (plan 0026 Ph1.4, low) | `crates/tantra-exec-paper` |
 
 ## Closed Gaps
 
 | # | Title | Closed In |
-|---|-------|-----------|
+|---|---|---|
+| 0017 | Slicer `FreezeLimitCatalog` duplicates the risk gate's `freeze_limits` | Closed 2026-12-08 (`73e64a4`): `FreezeLimitSource` port (`tantra-exec-router/src/slicer/freeze.rs`) + `SharedRiskEngine` impl (`RiskEngine::limits.freeze_limits`) with canonical `(Exchange, symbol)` matching and dynamic propagation; `TwapPlan::build` accepts `&dyn FreezeLimitSource`. Tests `slicer_freeze_catalog_tests` (6), `slicer_twap_tests` (10). |
+| 0016 | No Vault / cloud secret-manager `CredentialStore` (`vault` feature) | Closed 2026-12-08 (`03d2006`): `VaultCredentialStore`, `VaultConfig`, `VaultAuth` (AppRole / k8s service-account JWT login + token renewal, secret-safe redacted logs) behind `tantra-exec-auth` `vault` feature reading `secret/data/tantra/{broker}`. Tests `vault_store_tests`. |
+| 0014 | Paper exchange had no SPAN/exposure margin model for short-opening legs | Closed 2026-12-08 (`1066e57`): `crates/tantra-exec-paper/src/span.rs` (`SpanMarginProvider`, `SpanRiskTable::from_csv`/`from_json` keyed by contract + `NaiveDate`, 16-scenario portfolio SPAN + parametric spread/hedge credit, short-option minimum + exposure), `PaperExchange::with_span_margin` blocking margin on short opens, releasing on closes, rejecting `InsufficientMargin`, and `PaperExchangeExecutor::fetch_margins`/`estimate_basket_margin`. Tests `span_margin_tests` (3), `cashflow_deposit_tests` (3). |
+| 0011 | Order normalisation: tick/lot rounding, GTC validation, SEBI algo id enforcement | Closed 2026-12-08 (`73e64a4`, `03d2006`): `crates/tantra-exec-core/src/order_norm.rs` (`InstrumentSpec`, `TickRounding`, `ValidatedOrder`, `validate_algo_id`); Zerodha (`validity=TTL` with `validity_ttl_minutes`, else error), Upstox & Angel One (`Gtc => Err(InvalidRequest)`) reject unsupported TIF and enforce spec + SEBI `algo_id`. |
+| 0010 | Rate limiter: per-class buckets, `(broker, account_id, class)`, injected clock, bounded wait, `RateLimitStore` port | Closed 2026-12-08 (`73e64a4`): `crates/tantra-exec-core/src/ratelimit.rs` (`RateClass`, `RateLimitKey`, `RateClock`/`TokioRateClock`, `DEFAULT_MAX_WAIT`, `RateLimitStore` + `InMemoryRateLimitStore`, `RateLimitedBroker::preset_for_account`, explicit `BrokerError::InvalidRequest` on unknown broker; distributed Redis/DB store belongs in `tantra-runtime-persistence`). |
+| 0009 | Audit WAL integrity: full-field v2 hash chain, torn tail repair, lock file, async writer, PAN tokenization, SEBI retention | Closed 2026-12-08 (`2b30b2b`): `crates/tantra-exec-audit` (`chain_version=2` digesting all record fields with v1 backwards verifier, `open()` torn-tail truncation + last-segment verification, exclusive advisory directory lock file, async `AuditWriter` + group-commit fsync + dir fsync on rotation, PAN tokenization, 8-year SEBI retention manifest; runtime wiring in `tantra-runtime` gap `0033`). Tests `exporter_tests` (4), `hash_chain_tests` (8), `journal_tests` (9). |
+| 0008 | Session token lifecycle: `TokenProvider` port, expiry-anchor table, force refresh + retry on `Auth`, WS reconnect rotation | Closed 2026-12-08 (`03d2006`): `TokenProvider` (`SessionTokenProvider`, `StaticTokenProvider`) + IST broker expiry anchors (Zerodha 06:00, Upstox 03:30, Angel One 05:00) in `tantra-exec-auth`, single refresh-and-retry on `BrokerError::Auth` + live provider reads on WS reconnect across Zerodha, Upstox, and Angel One. Tests `token_provider_tests` + broker adapter auth/ws suites. |
+| 0006 | TWAP slicer durable `ParentOrderState`, deterministic leg ids, injected `SlicerClock`, parent exposure in SOR | Closed 2026-12-08 (`73e64a4`): `ParentOrderState` + `InMemoryParentOrderStore`/`FileParentOrderStore`, deterministic `{parent}:twap:{leg}:{step}` client IDs, `SlicerClock` trait + `run_twap_with`, `ResilientRouter::{live_quantity_for_parent,live_orders_for_parent}` across accounts. Tests `slicer_twap_tests` (10), `slicer_slice_proptests` (3), `sor_ownership_tests` (6). |
 | 0015 | Broker mappings turned missing prices/quantities into `Price::ZERO` / `Quantity::ZERO` | Closed 2026-12-03 (`24d047c` zerodha, `208025a` upstox, `db989fa` angelone): order-type, order-book, position and modify mappings return typed `BrokerError::Transport` / `InvalidRequest` for missing required fields; fills/ticks with no usable price are dropped with `tracing::warn`; genuine MARKET wire zeros kept. Root gate rule 7 in `scripts/check-fabricated-data.sh`. |
 | 0012 | Credential store: legacy `HONBA_*` env names, no file backend, in-memory sessions only | Closed 2026-12-03 (`c7879cc`): `EnvCredentialStore` resolves `TANTRA_{BROKER}_{FIELD}_FILE` > `TANTRA_{BROKER}_{FIELD}` > deprecated `HONBA_*` (warning names the variable only); read-only `FileCredentialStore` (k8s mounted-secret layout, rejects world-accessible files); `SessionStore` port + `MemorySessionStore` + `EncryptedFileSessionStore` (ChaCha20-Poly1305, broker-bound AAD, 0600 atomic writes) wired via `SessionManager::with_session_store`. Vault/cloud secret-manager store split to gap 0016. Tests `credentials_tests` (13), `file_store_tests` (4), `session_store_tests` (7). |
 | 0007 | Secret types derive `Debug`/`Serialize`, lack `Zeroize`, plain `String` | Closed 2026-12-03 (`92dd2fa`, on `tantra-core` `95b1675` `SecretString`): `BrokerCredentials` secrets, `SessionTokens`, Zerodha/Upstox executor tokens, Upstox/Angel One feed configs, Angel One executor tokens and the Zerodha postback secret are `SecretString` (redacted `Debug`, no `Serialize`, zeroize on drop); `Totp` key is `Zeroizing<Vec<u8>>`; `BrokerCredentials` drops `Serialize` (keyring store serializes through a private view). Kite ticker URL with `access_token` is never logged. Tests `secret_redaction_tests` (4, incl. `assert_not_impl_any!(Serialize)`). |
