@@ -14,7 +14,9 @@ use tantra_exec_core::{
 use tokio::sync::mpsc;
 
 use tantra_exec_core::{BrokerError, BrokerExecutionEvent, ExecutionStream};
-use tantra_exec_zerodha::{KiteTickerOrderStream, parse_order_update_frame};
+use tantra_exec_zerodha::{
+    KiteTickerOrderStream, WS_FRAME_CHANNEL_CAPACITY, parse_order_update_frame,
+};
 
 fn frame(updates: serde_json::Value) -> String {
     serde_json::json!({ "type": "order", "data": updates }).to_string()
@@ -83,21 +85,27 @@ fn skips_foreign_frames_and_errors_on_error_frames() {
 
 #[tokio::test]
 async fn stream_emits_ack_then_delta_fills_rejection_cancel() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let mut stream = KiteTickerOrderStream::new(rx)
         .with_correlation_store(store_with("220119000332528", uuid::Uuid::new_v4()), "acct");
 
     tx.send(frame(serde_json::json!([update("OPEN", 0)])))
+        .await
         .unwrap();
     tx.send(frame(serde_json::json!([update("UPDATE", 40)])))
+        .await
         .unwrap();
     tx.send(frame(serde_json::json!([update("UPDATE", 70)])))
+        .await
         .unwrap();
     tx.send(frame(serde_json::json!([update("COMPLETE", 100)])))
+        .await
         .unwrap();
     tx.send(frame(serde_json::json!([update("REJECTED", 0)])))
+        .await
         .unwrap();
     tx.send(frame(serde_json::json!([update("CANCELLED", 0)])))
+        .await
         .unwrap();
 
     let ack = stream.next_event().await.expect("ack");
@@ -141,11 +149,12 @@ async fn stream_emits_ack_then_delta_fills_rejection_cancel() {
 
 #[tokio::test]
 async fn correlation_lookup_flows_into_events() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let oid = uuid::Uuid::new_v4();
     let mut stream = KiteTickerOrderStream::new(rx)
         .with_correlation_store(store_with("220119000332528", oid), "acct");
     tx.send(frame(serde_json::json!([update("OPEN", 0)])))
+        .await
         .unwrap();
     match stream.next_event().await.unwrap() {
         BrokerExecutionEvent::OrderAck(a) => assert_eq!(a.client_order_id, oid),
@@ -155,7 +164,7 @@ async fn correlation_lookup_flows_into_events() {
 
 #[tokio::test]
 async fn stream_closes_with_transport_error_after_channel_drop() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let mut stream = KiteTickerOrderStream::new(rx);
     drop(tx);
     let err = stream.next_event().await.expect_err("closed");
@@ -172,6 +181,7 @@ async fn ticker_connector_resolves_into_stream_stream_type() {
         backoff: Duration::from_millis(1),
         max_backoff: Duration::from_millis(2),
         keepalive: Duration::from_secs(1),
+        ..Default::default()
     };
     let result = tokio::time::timeout(
         Duration::from_secs(10),
@@ -200,9 +210,10 @@ fn store_with(oid: &str, client: uuid::Uuid) -> Arc<InMemoryOrderCorrelationStor
 
 #[tokio::test]
 async fn unknown_order_without_tag_is_unmatched_never_nil() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let mut stream = KiteTickerOrderStream::new(rx);
     tx.send(frame(serde_json::json!([update("OPEN", 0)])))
+        .await
         .unwrap();
     match stream.next_event().await.unwrap() {
         BrokerExecutionEvent::Unmatched(u) => {
@@ -215,7 +226,7 @@ async fn unknown_order_without_tag_is_unmatched_never_nil() {
 
 #[tokio::test]
 async fn exact_tag_attributes_and_records_in_store() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let client = uuid::Uuid::new_v4();
     let store = Arc::new(InMemoryOrderCorrelationStore::default());
     let mut stream = KiteTickerOrderStream::new(rx).with_correlation_store(store.clone(), "acct");
@@ -224,6 +235,7 @@ async fn exact_tag_attributes_and_records_in_store() {
         0,
         &client.to_string()
     )])))
+    .await
     .unwrap();
     match stream.next_event().await.unwrap() {
         BrokerExecutionEvent::OrderAck(a) => assert_eq!(a.client_order_id, client),
@@ -239,12 +251,13 @@ async fn exact_tag_attributes_and_records_in_store() {
 
 #[tokio::test]
 async fn seeded_cumulative_fill_suppresses_duplicate_fill() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let client = uuid::Uuid::new_v4();
     let mut stream = KiteTickerOrderStream::new(rx)
         .with_correlation_store(store_with("220119000332528", client), "acct");
     stream.seed_cumulative_fill("220119000332528", tantra_core::Quantity::from_u64(100));
     tx.send(frame(serde_json::json!([update("COMPLETE", 100)])))
+        .await
         .unwrap();
     drop(tx);
     assert!(matches!(
@@ -255,7 +268,7 @@ async fn seeded_cumulative_fill_suppresses_duplicate_fill() {
 
 #[tokio::test]
 async fn reconnect_flag_is_taken_once() {
-    let (_tx, rx) = mpsc::unbounded_channel::<String>();
+    let (_tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let mut stream = KiteTickerOrderStream::new(rx);
     assert!(!stream.take_reconnected());
     stream.reconnect_flag().store(true, Ordering::Release);
@@ -271,13 +284,14 @@ fn tagged_update(status: &str, filled: u64, tag: &str) -> serde_json::Value {
 
 #[tokio::test]
 async fn complete_drops_delta_tracker_so_replay_reemits_same_fill_id() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let tag = tantra_exec_core::OrderTag::encode_uuid_full(uuid::Uuid::new_v4());
     let mut stream = KiteTickerOrderStream::new(rx);
     for _ in 0..2 {
         tx.send(frame(serde_json::json!([tagged_update(
             "COMPLETE", 100, &tag
         )])))
+        .await
         .unwrap();
     }
     let mut ids = Vec::new();
@@ -292,13 +306,13 @@ async fn complete_drops_delta_tracker_so_replay_reemits_same_fill_id() {
 
 #[tokio::test]
 async fn ticker_fill_without_any_price_is_dropped_not_zero_priced() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let mut stream = KiteTickerOrderStream::new(rx)
         .with_correlation_store(store_with("220119000332528", uuid::Uuid::new_v4()), "acct");
     let mut bad = update("UPDATE", 40);
     bad["average_price"] = serde_json::json!(0);
     bad["price"] = serde_json::json!(0);
-    tx.send(frame(serde_json::json!([bad]))).unwrap();
+    tx.send(frame(serde_json::json!([bad]))).await.unwrap();
     drop(tx);
     // Stream closes with a transport error; no Fill is emitted before it.
     let next = stream.next_event().await;

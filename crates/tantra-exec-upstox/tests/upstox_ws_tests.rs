@@ -11,7 +11,9 @@ use tantra_exec_core::{
     BrokerError, BrokerExecutionEvent, CorrelationKey, ExecutionStream,
     InMemoryOrderCorrelationStore, OrderCorrelationStore, UnmatchedReason,
 };
-use tantra_exec_upstox::{UpstoxOrderStream, parse_portfolio_feed_frame};
+use tantra_exec_upstox::{
+    UpstoxOrderStream, WS_FRAME_CHANNEL_CAPACITY, parse_portfolio_feed_frame,
+};
 
 fn frame() -> String {
     serde_json::json!({
@@ -49,10 +51,10 @@ fn frame() -> String {
 
 #[tokio::test]
 async fn complete_update_emits_full_fill_with_exact_price() {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(WS_FRAME_CHANNEL_CAPACITY);
     let mut stream = UpstoxOrderStream::new(rx)
         .with_correlation_store(store_with("240221000010011", uuid::Uuid::new_v4()), "acct");
-    tx.send(frame()).unwrap();
+    tx.send(frame()).await.unwrap();
     let event = stream.next_event().await.expect("fill");
     match event {
         BrokerExecutionEvent::Fill(fill) => {
@@ -73,7 +75,7 @@ async fn complete_update_emits_full_fill_with_exact_price() {
 
 #[tokio::test]
 async fn open_rejected_cancelled_map_and_deltas_track() {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(WS_FRAME_CHANNEL_CAPACITY);
     let mut stream = UpstoxOrderStream::new(rx)
         .with_correlation_store(store_with("240221000010012", uuid::Uuid::new_v4()), "acct");
 
@@ -89,18 +91,20 @@ async fn open_rejected_cancelled_map_and_deltas_track() {
         "transaction_type": "SELL",
         "exchange_timestamp": "2024-02-21 10:00:00"
     });
-    tx.send(base.to_string()).unwrap();
+    tx.send(base.to_string()).await.unwrap();
 
     // Partial fill 2 of 5 then complete 5 → deltas 2 then 3.
     tx.send(patch(
         &base,
         json!({"status": "partial fill", "filled_quantity": 2}),
     ))
+    .await
     .unwrap();
     tx.send(patch(
         &base,
         json!({"status": "complete", "filled_quantity": 5}),
     ))
+    .await
     .unwrap();
 
     let ack = stream.next_event().await.expect("ack");
@@ -125,6 +129,7 @@ async fn open_rejected_cancelled_map_and_deltas_track() {
         &base,
         json!({"status": "rejected", "status_message": "SLTP not valid"}),
     ))
+    .await
     .unwrap();
     let rejected = stream.next_event().await.expect("rejected");
     match rejected {
@@ -136,6 +141,7 @@ async fn open_rejected_cancelled_map_and_deltas_track() {
     }
 
     tx.send(patch(&base, json!({"status": "cancelled"})))
+        .await
         .unwrap();
     let cancelled = stream.next_event().await.expect("cancelled");
     assert!(matches!(
@@ -178,11 +184,11 @@ fn foreign_and_malformed_frames_behave() {
 
 #[tokio::test]
 async fn correlation_lookup_flows_into_events() {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(WS_FRAME_CHANNEL_CAPACITY);
     let cid = uuid::Uuid::new_v4();
     let mut stream = UpstoxOrderStream::new(rx)
         .with_correlation_store(store_with("240221000010011", cid), "acct");
-    tx.send(frame()).unwrap();
+    tx.send(frame()).await.unwrap();
     match stream.next_event().await.unwrap() {
         BrokerExecutionEvent::OrderAck(_) => panic!("complete frame must be a fill"),
         BrokerExecutionEvent::Fill(fill) => assert_eq!(fill.client_order_id, cid),
@@ -197,7 +203,7 @@ async fn correlation_lookup_flows_into_events() {
 
 #[tokio::test]
 async fn stream_closes_with_transport_after_channel_drop() {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(WS_FRAME_CHANNEL_CAPACITY);
     let mut stream = UpstoxOrderStream::new(rx);
     drop(tx);
     assert!(matches!(
@@ -216,9 +222,9 @@ fn store_with(oid: &str, client: uuid::Uuid) -> Arc<InMemoryOrderCorrelationStor
 
 #[tokio::test]
 async fn unknown_order_without_tag_is_unmatched_never_nil() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let mut stream = UpstoxOrderStream::new(rx);
-    tx.send(frame_with("open", 0, "algo-m2")).unwrap();
+    tx.send(frame_with("open", 0, "algo-m2")).await.unwrap();
     match stream.next_event().await.unwrap() {
         BrokerExecutionEvent::Unmatched(u) => {
             assert_eq!(u.order_id, "240221000010011");
@@ -230,11 +236,13 @@ async fn unknown_order_without_tag_is_unmatched_never_nil() {
 
 #[tokio::test]
 async fn exact_tag_attributes_and_records_in_store() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let client = uuid::Uuid::new_v4();
     let store = Arc::new(InMemoryOrderCorrelationStore::default());
     let mut stream = UpstoxOrderStream::new(rx).with_correlation_store(store.clone(), "acct");
-    tx.send(frame_with("open", 0, &client.to_string())).unwrap();
+    tx.send(frame_with("open", 0, &client.to_string()))
+        .await
+        .unwrap();
     match stream.next_event().await.unwrap() {
         BrokerExecutionEvent::OrderAck(a) => assert_eq!(a.client_order_id, client),
         other => panic!("expected ack, got {other:?}"),
@@ -249,12 +257,12 @@ async fn exact_tag_attributes_and_records_in_store() {
 
 #[tokio::test]
 async fn seeded_cumulative_fill_suppresses_duplicate_fill() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let client = uuid::Uuid::new_v4();
     let mut stream = UpstoxOrderStream::new(rx)
         .with_correlation_store(store_with("240221000010011", client), "acct");
     stream.seed_cumulative_fill("240221000010011", tantra_core::Quantity::from_u64(100));
-    tx.send(frame()).unwrap();
+    tx.send(frame()).await.unwrap();
     drop(tx);
     assert!(matches!(
         stream.next_event().await,
@@ -264,7 +272,7 @@ async fn seeded_cumulative_fill_suppresses_duplicate_fill() {
 
 #[tokio::test]
 async fn reconnect_flag_is_taken_once() {
-    let (_tx, rx) = mpsc::unbounded_channel::<String>();
+    let (_tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let mut stream = UpstoxOrderStream::new(rx);
     assert!(!stream.take_reconnected());
     stream.reconnect_flag().store(true, Ordering::Release);
@@ -282,11 +290,11 @@ fn frame_with(status: &str, filled: u64, tag: &str) -> String {
 
 #[tokio::test]
 async fn complete_drops_delta_tracker_so_replay_reemits_same_fill_id() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let tag = tantra_exec_core::OrderTag::encode_uuid_full(uuid::Uuid::new_v4());
     let mut stream = UpstoxOrderStream::new(rx);
     for _ in 0..2 {
-        tx.send(frame_with("complete", 10, &tag)).unwrap();
+        tx.send(frame_with("complete", 10, &tag)).await.unwrap();
     }
     let mut ids = Vec::new();
     for _ in 0..2 {
@@ -300,13 +308,13 @@ async fn complete_drops_delta_tracker_so_replay_reemits_same_fill_id() {
 
 #[tokio::test]
 async fn fill_without_any_price_is_dropped_not_zero_priced() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let tag = tantra_exec_core::OrderTag::encode_uuid_full(uuid::Uuid::new_v4());
     let mut stream = UpstoxOrderStream::new(rx);
     let mut v: Value = serde_json::from_str(&frame_with("complete", 10, &tag)).expect("json");
     v["average_price"] = json!(0);
     v["price"] = json!(0);
-    tx.send(v.to_string()).unwrap();
+    tx.send(v.to_string()).await.unwrap();
     drop(tx);
     let next = stream.next_event().await;
     assert!(

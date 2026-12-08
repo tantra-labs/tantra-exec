@@ -15,8 +15,9 @@ pub mod mapping;
 mod ws;
 
 pub use ws::{
-    UPSTOX_WS_URL, UpstoxFeedUpdate, UpstoxOrderStream, parse_portfolio_feed_frame,
-    spawn_order_updates, spawn_order_updates_with,
+    FeedConnectConfig, UPSTOX_WS_URL, UpstoxFeedUpdate, UpstoxOrderStream,
+    WS_FRAME_CHANNEL_CAPACITY, parse_portfolio_feed_frame, spawn_order_updates,
+    spawn_order_updates_with, spawn_order_updates_with_provider,
 };
 
 use async_trait::async_trait;
@@ -25,6 +26,8 @@ use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use rust_decimal::Decimal;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -32,25 +35,39 @@ use tantra_core::{
     InstrumentId, Money, OrderAck, OrderRequest, OrderSide, OrderStatus, OrderType, Price,
     Quantity, TimeInForce,
 };
+use tantra_exec_auth::{StaticTokenProvider, TokenProvider};
 use tantra_exec_core::ProductCodes;
 use tantra_exec_core::decimal::{format_fixed_exact, quantity_to_u32_exact};
 use tantra_exec_core::wire;
 use tantra_exec_core::{
-    BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition, BrokerRateCatalog,
-    DecodedOrderTag, OrderSnapshot, OrderTag, PositionSide, Product, RateLimitedBroker,
+    BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition, DecodedOrderTag,
+    InstrumentSpec, OrderSnapshot, PositionSide, Product, RateLimitedBroker, ValidatedOrder,
 };
 
 /// Upstox execution adapter.
 pub struct UpstoxExecutor {
     /// Upstox API key
     pub api_key: String,
-    /// OAuth Bearer access token
+    /// Initial OAuth Bearer access token (fallback/compatibility field)
     pub access_token: tantra_core::SecretString,
     /// Base URL (configurable for testing)
     pub base_url: String,
     /// Default product used when an order carries no explicit taxonomy choice
     pub product: Product,
+    token_provider: Arc<dyn TokenProvider>,
+    instrument_specs: HashMap<InstrumentId, InstrumentSpec>,
     client: reqwest::Client,
+}
+
+impl std::fmt::Debug for UpstoxExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstoxExecutor")
+            .field("api_key", &self.api_key)
+            .field("access_token", &"[REDACTED]")
+            .field("base_url", &self.base_url)
+            .field("product", &self.product)
+            .finish()
+    }
 }
 
 impl UpstoxExecutor {
@@ -71,11 +88,43 @@ impl UpstoxExecutor {
         access_token: impl Into<String>,
         base_url: impl Into<String>,
     ) -> Self {
+        let tok: String = access_token.into();
+        let provider: Arc<dyn TokenProvider> = Arc::new(StaticTokenProvider::new(tok.clone()));
         Self {
             api_key: api_key.into(),
-            access_token: tantra_core::SecretString::new(access_token),
+            access_token: tantra_core::SecretString::new(tok),
             base_url: base_url.into(),
             product: Product::Delivery,
+            token_provider: provider,
+            instrument_specs: HashMap::new(),
+            client: reqwest::Client::builder()
+                .timeout(Self::REQUEST_TIMEOUT)
+                .build()
+                .expect("reqwest client builds without a TLS backend failure"),
+        }
+    }
+
+    /// Create adapter wired to a rotating [`TokenProvider`] on the default base URL.
+    pub fn with_token_provider(
+        api_key: impl Into<String>,
+        token_provider: Arc<dyn TokenProvider>,
+    ) -> Self {
+        Self::with_base_url_and_token_provider(api_key, Self::DEFAULT_BASE_URL, token_provider)
+    }
+
+    /// Create adapter wired to a rotating [`TokenProvider`] and custom base URL.
+    pub fn with_base_url_and_token_provider(
+        api_key: impl Into<String>,
+        base_url: impl Into<String>,
+        token_provider: Arc<dyn TokenProvider>,
+    ) -> Self {
+        Self {
+            api_key: api_key.into(),
+            access_token: tantra_core::SecretString::new(""),
+            base_url: base_url.into(),
+            product: Product::Delivery,
+            token_provider,
+            instrument_specs: HashMap::new(),
             client: reqwest::Client::builder()
                 .timeout(Self::REQUEST_TIMEOUT)
                 .build()
@@ -89,6 +138,20 @@ impl UpstoxExecutor {
         self
     }
 
+    /// Register an explicit [`InstrumentSpec`] (tick size + lot size) for validation.
+    pub fn with_instrument_spec(mut self, instrument: InstrumentId, spec: InstrumentSpec) -> Self {
+        self.instrument_specs.insert(instrument, spec);
+        self
+    }
+
+    /// Effective [`InstrumentSpec`] for `instrument`, falling back to exchange defaults.
+    pub fn spec_for(&self, instrument: &InstrumentId) -> InstrumentSpec {
+        self.instrument_specs
+            .get(instrument)
+            .copied()
+            .unwrap_or_else(|| InstrumentSpec::default_for(instrument))
+    }
+
     /// Override the HTTP request timeout applied to REST calls.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.client = reqwest::Client::builder()
@@ -100,20 +163,20 @@ impl UpstoxExecutor {
 
     /// Wrap with the Upstox rate-limit preset.
     pub fn rate_limited(self) -> Result<RateLimitedBroker<Self>, BrokerError> {
-        RateLimitedBroker::with_config(self, BrokerRateCatalog::for_broker("upstox"))
+        RateLimitedBroker::preset(self)
     }
 
-    fn auth_headers(&self) -> Result<HeaderMap, BrokerError> {
+    fn auth_headers_with_token(&self, access_token: &str) -> Result<HeaderMap, BrokerError> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let auth_val =
-            HeaderValue::from_str(&format!("Bearer {}", self.access_token.expose_secret()))
-                .map_err(|e| BrokerError::Auth(format!("invalid token format: {e}")))?;
+        let auth_val = HeaderValue::from_str(&format!("Bearer {access_token}"))
+            .map_err(|e| BrokerError::Auth(format!("invalid token format: {e}")))?;
         headers.insert(AUTHORIZATION, auth_val);
         Ok(headers)
     }
 
-    /// Build the Upstox v2 order placement JSON payload.
+    /// Build the Upstox v2 order placement JSON payload using the default
+    /// [`InstrumentSpec`] for the exchange.
     ///
     /// `price` and `trigger_price` serialize as exact strings carrying scale 2
     /// (paise); `quantity` is a validated integral u32. No f64 anywhere.
@@ -121,7 +184,26 @@ impl UpstoxExecutor {
         req: &OrderRequest,
         product: Product,
     ) -> Result<UpstoxOrderPayload, BrokerError> {
-        let quantity_int = quantity_to_u32_exact(req.quantity.value())?;
+        let spec = InstrumentSpec::default_for(&req.instrument);
+        Self::build_order_payload_with_spec(req, product, &spec)
+    }
+
+    /// Build the Upstox v2 order placement JSON payload validated against `spec`.
+    pub fn build_order_payload_with_spec(
+        req: &OrderRequest,
+        product: Product,
+        spec: &InstrumentSpec,
+    ) -> Result<UpstoxOrderPayload, BrokerError> {
+        let validated = ValidatedOrder::validate(req.clone(), spec)?;
+        Self::build_validated_order_payload(&validated, product)
+    }
+
+    fn build_validated_order_payload(
+        validated: &ValidatedOrder,
+        product: Product,
+    ) -> Result<UpstoxOrderPayload, BrokerError> {
+        let req = validated.as_request();
+        let quantity_int = validated.quantity_u32();
 
         let (order_type, price, trigger_price) = match req.order_type {
             OrderType::Market => ("MARKET", None, None),
@@ -138,7 +220,12 @@ impl UpstoxExecutor {
         let validity = match req.tif {
             TimeInForce::Day => "DAY",
             TimeInForce::Ioc => "IOC",
-            TimeInForce::Gtc => "DAY",
+            TimeInForce::Gtc => {
+                return Err(BrokerError::InvalidRequest(
+                    "TimeInForce::Gtc is not supported by Upstox v2 regular orders; use Day or Ioc"
+                        .into(),
+                ));
+            }
         };
 
         let instrument_token = req
@@ -161,7 +248,7 @@ impl UpstoxExecutor {
                 Some(p) => Some(format_fixed_exact(p.value(), 2)?),
                 None => None,
             },
-            tag: Some(OrderTag::from_request(req).wire_tag_full()),
+            tag: Some(validated.wire_tag_for_broker("upstox")),
             instrument_token,
             order_type: order_type.to_string(),
             transaction_type: transaction_type.to_string(),
@@ -190,7 +277,7 @@ impl UpstoxExecutor {
     }
 
     /// Instrumented Upstox request attaching tracing span, W3C `traceparent`,
-    /// and Prometheus latency metrics.
+    /// Prometheus latency metrics, and single-flight auth refresh + one retry.
     async fn request_upstox_traced(
         &self,
         method: Method,
@@ -198,6 +285,60 @@ impl UpstoxExecutor {
         json_body: Option<Value>,
         trace_context: Option<&tantra_core::TraceContext>,
         ambiguous_on_io_err: Option<Uuid>,
+    ) -> Result<Value, BrokerError> {
+        let tokens = self
+            .token_provider
+            .current()
+            .await
+            .map_err(|e| BrokerError::Auth(format!("upstox token provider failed: {e}")))?;
+        let first_token = tokens.access_token.expose_secret().to_string();
+
+        match self
+            .send_upstox_once(
+                method.clone(),
+                path,
+                json_body.clone(),
+                trace_context,
+                ambiguous_on_io_err,
+                &first_token,
+            )
+            .await
+        {
+            Err(BrokerError::Auth(first_err)) => {
+                match self
+                    .token_provider
+                    .refresh_after_auth_failure(&first_token)
+                    .await
+                {
+                    Ok(refreshed) => {
+                        let next_token = refreshed.access_token.expose_secret().to_string();
+                        self.send_upstox_once(
+                            method,
+                            path,
+                            json_body,
+                            trace_context,
+                            ambiguous_on_io_err,
+                            &next_token,
+                        )
+                        .await
+                    }
+                    Err(refresh_err) => Err(BrokerError::Auth(format!(
+                        "{first_err}; token refresh failed: {refresh_err}"
+                    ))),
+                }
+            }
+            other => other,
+        }
+    }
+
+    async fn send_upstox_once(
+        &self,
+        method: Method,
+        path: &str,
+        json_body: Option<Value>,
+        trace_context: Option<&tantra_core::TraceContext>,
+        ambiguous_on_io_err: Option<Uuid>,
+        access_token: &str,
     ) -> Result<Value, BrokerError> {
         let span = tracing::info_span!(
             "broker_http_request",
@@ -208,7 +349,7 @@ impl UpstoxExecutor {
         );
         let _guard = span.enter();
 
-        let mut headers = self.auth_headers()?;
+        let mut headers = self.auth_headers_with_token(access_token)?;
         if let Some(tc) = trace_context
             && let Ok(val) = HeaderValue::from_str(&tc.to_traceparent())
         {
@@ -536,7 +677,14 @@ impl BrokerExecutor for UpstoxExecutor {
     }
 
     async fn place_order(&self, req: OrderRequest) -> Result<OrderAck, BrokerError> {
-        let payload = Self::build_order_payload(&req, self.product)?;
+        let spec = self.spec_for(&req.instrument);
+        let validated = ValidatedOrder::validate(req, &spec)?;
+        self.place_validated_order(validated).await
+    }
+
+    async fn place_validated_order(&self, order: ValidatedOrder) -> Result<OrderAck, BrokerError> {
+        let payload = Self::build_validated_order_payload(&order, self.product)?;
+        let req = order.into_inner();
         let body = self
             .request_upstox_traced(
                 Method::POST,

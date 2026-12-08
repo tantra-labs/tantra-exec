@@ -6,11 +6,12 @@
 //! exposes:
 //!
 //! - [`parse_order_update_frame`] — pure text-frame → updates decoder
-//! - [`KiteTickerOrderStream`] — [`ExecutionStream`] over a text-frame
+//! - [`KiteTickerOrderStream`] — [`ExecutionStream`] over a bounded text-frame
 //!   channel with cumulative-fill delta tracking and injectable order-id →
 //!   client-correlation lookup
-//! - [`spawn_order_updates`] — live WebSocket connector with retry/backoff
-//!   and keepalive pings
+//! - [`spawn_order_updates`] / [`spawn_order_updates_with_provider`] — live
+//!   WebSocket connector with per-reconnect [`TokenProvider`] token fetch,
+//!   retry/backoff, and keepalive pings
 //!
 //! <https://kite.trade/docs/connect/v3/websocket/>
 
@@ -28,6 +29,7 @@ use tokio::sync::mpsc;
 use tantra_core::{
     FillReport, InstrumentId, Money, OrderAck, OrderSide, OrderStatus, Price, Quantity,
 };
+use tantra_exec_auth::{StaticTokenProvider, TokenProvider};
 use tantra_exec_core::wire;
 use tantra_exec_core::{
     BrokerError, BrokerExecutionEvent, CorrelationKey, DecodedOrderTag, ExecutionStream,
@@ -36,6 +38,31 @@ use tantra_exec_core::{
 
 /// Default Kite Ticker endpoint.
 pub const TICKER_WS_URL: &str = "wss://ws.kite.trade";
+
+/// Bounded inbound frame buffer capacity for WS order streams.
+pub const WS_FRAME_CHANNEL_CAPACITY: usize = 1024;
+
+/// Scrub sensitive query-string secrets (such as `access_token=...`) from URLs
+/// and tungstenite error strings before logging or returning [`BrokerError`].
+pub fn redact_ws_query_secrets(input: &str) -> String {
+    let mut out = input.to_string();
+    for key in ["access_token=", "api_key="] {
+        let mut cursor = 0;
+        while let Some(rel) = out[cursor..].find(key) {
+            let start = cursor + rel + key.len();
+            let end = out[start..]
+                .find(['&', ' ', '"', '\'', ')', '}'])
+                .map_or(out.len(), |r| start + r);
+            if &out[start..end] != "[REDACTED]" {
+                out.replace_range(start..end, "[REDACTED]");
+                cursor = start + "[REDACTED]".len();
+            } else {
+                cursor = end;
+            }
+        }
+    }
+    out
+}
 
 /// One order-update record from a Kite Ticker `type: "order"` frame.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -177,7 +204,7 @@ fn ticker_price_of(update: &KiteTickerOrderUpdate) -> Option<Price> {
 /// cumulative `filled_quantity` between consecutive updates, so OMS
 /// aggregation across partial fills stays correct.
 pub struct KiteTickerOrderStream {
-    frame_rx: mpsc::UnboundedReceiver<String>,
+    frame_rx: mpsc::Receiver<String>,
     pending: VecDeque<BrokerExecutionEvent>,
     fills: HashMap<String, u64>,
     correlation: Option<(Arc<dyn OrderCorrelationStore>, String)>,
@@ -185,8 +212,8 @@ pub struct KiteTickerOrderStream {
 }
 
 impl KiteTickerOrderStream {
-    /// Stream fed by text frames from a channel.
-    pub fn new(frame_rx: mpsc::UnboundedReceiver<String>) -> Self {
+    /// Stream fed by text frames from a bounded channel.
+    pub fn new(frame_rx: mpsc::Receiver<String>) -> Self {
         Self {
             frame_rx,
             pending: VecDeque::new(),
@@ -406,6 +433,8 @@ impl ExecutionStream for KiteTickerOrderStream {
 /// Ticker WebSocket connection behaviour knobs.
 #[derive(Debug, Clone)]
 pub struct TickerConnectConfig {
+    /// WebSocket URL root (defaults to [`TICKER_WS_URL`]).
+    pub ws_url: String,
     /// Connection attempts per epoch (each epoch spans one successful
     /// connect + full lifetime; a retry epoch begins on disconnect).
     pub max_attempts: u32,
@@ -421,6 +450,7 @@ pub struct TickerConnectConfig {
 impl Default for TickerConnectConfig {
     fn default() -> Self {
         Self {
+            ws_url: TICKER_WS_URL.to_string(),
             max_attempts: 8,
             backoff: Duration::from_secs(2),
             max_backoff: Duration::from_secs(30),
@@ -430,11 +460,6 @@ impl Default for TickerConnectConfig {
 }
 
 /// Connect to Kite Ticker for order updates and spawn the read loop.
-///
-/// The returned stream terminates with `BrokerError::Transport` when all
-/// reconnect attempts are exhausted and the channel is closed. Kite order
-/// updates flow on any connection (no subscription required for the
-/// `order` frame type).
 pub async fn spawn_order_updates(
     api_key: &str,
     access_token: &str,
@@ -448,35 +473,90 @@ pub async fn spawn_order_updates_with(
     access_token: &str,
     config: TickerConnectConfig,
 ) -> Result<KiteTickerOrderStream, BrokerError> {
+    let provider: Arc<dyn TokenProvider> = Arc::new(StaticTokenProvider::new(access_token));
+    spawn_order_updates_with_provider(api_key, provider, config).await
+}
+
+/// Connect to Kite Ticker fetching a fresh session token from `token_provider`
+/// on every initial attempt and reconnect epoch, over a bounded frame channel.
+pub async fn spawn_order_updates_with_provider(
+    api_key: &str,
+    token_provider: Arc<dyn TokenProvider>,
+    config: TickerConnectConfig,
+) -> Result<KiteTickerOrderStream, BrokerError> {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let reconnected = Arc::new(AtomicBool::new(false));
     let reconnected_task = Arc::clone(&reconnected);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), BrokerError>>();
 
     let api_key = api_key.to_string();
-    let access_token = access_token.to_string();
     tokio::spawn(async move {
         let mut delay = config.backoff;
         let mut ready = Some(ready_tx);
+        let mut last_err: Option<BrokerError> = None;
+
         for attempt in 1..=config.max_attempts {
+            let tokens = match token_provider.current().await {
+                Ok(t) => t,
+                Err(err) => {
+                    let msg = format!("kite ticker token fetch failed: {err}");
+                    last_err = Some(BrokerError::Auth(msg.clone()));
+                    if attempt == config.max_attempts
+                        && let Some(ready) = ready.take()
+                    {
+                        let _ = ready.send(Err(BrokerError::Auth(msg)));
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(config.max_backoff);
+                    continue;
+                }
+            };
             // Kite requires a unique connection id; reuse is rejected.
             let uid = uuid::Uuid::new_v4().simple().to_string();
-            let url =
-                format!("{TICKER_WS_URL}?api_key={api_key}&access_token={access_token}&uid={uid}");
+            let sep = if config.ws_url.contains('?') {
+                '&'
+            } else {
+                '?'
+            };
+            let url = format!(
+                "{}{sep}api_key={api_key}&access_token={}&uid={uid}",
+                config.ws_url,
+                tokens.access_token.expose_secret()
+            );
             let socket = match tokio_tungstenite::connect_async(&url).await {
                 Ok((ws, _)) => ws,
                 Err(err) => {
-                    if let Some(ready) = ready.take() {
-                        let _ = ready.send(Err(BrokerError::Transport(format!(
-                            "kite ticker connect failed: {err}"
-                        ))));
+                    let is_auth_reject = matches!(
+                        &err,
+                        tokio_tungstenite::tungstenite::Error::Http(resp)
+                            if resp.status().as_u16() == 401 || resp.status().as_u16() == 403
+                    );
+                    if is_auth_reject {
+                        token_provider.invalidate().await;
                     }
+                    let sanitized = redact_ws_query_secrets(&err.to_string());
+                    let make_err = || {
+                        if is_auth_reject {
+                            BrokerError::Auth(format!("kite ticker auth rejected: {sanitized}"))
+                        } else {
+                            BrokerError::Transport(format!(
+                                "kite ticker connect failed: {sanitized}"
+                            ))
+                        }
+                    };
+                    if (!is_auth_reject || attempt == config.max_attempts)
+                        && let Some(ready) = ready.take()
+                    {
+                        let _ = ready.send(Err(make_err()));
+                    }
+                    last_err = Some(make_err());
                     tracing::warn!(
                         attempt,
-                        "kite ticker connect failed: {err}; retrying in {:?}",
+                        error = %sanitized,
+                        "kite ticker connect failed; retrying in {:?}",
                         delay
                     );
                     tokio::time::sleep(delay).await;
@@ -489,6 +569,8 @@ pub async fn spawn_order_updates_with(
             } else {
                 reconnected_task.store(true, Ordering::Release);
             }
+            delay = config.backoff;
+
             let (mut write, mut read) = socket.split();
             let mut keepalive = tokio::time::interval(config.keepalive);
             let mut connected = true;
@@ -506,7 +588,7 @@ pub async fn spawn_order_updates_with(
                     frame = read.next() => {
                         match frame {
                             Some(Ok(Message::Text(text))) => {
-                                if tx.send(text.to_string()).is_err() {
+                                if tx.send(text.to_string()).await.is_err() {
                                     // Consumer dropped: stop reading, close socket.
                                     connected = false;
                                 }
@@ -515,7 +597,8 @@ pub async fn spawn_order_updates_with(
                                 // Binary market-data ticks, Ping/Pong, Close, raw frames — no execution content.
                             }
                             Some(Err(err)) => {
-                                tracing::warn!(%err, "kite ticker read error");
+                                let sanitized = redact_ws_query_secrets(&err.to_string());
+                                tracing::warn!(error = %sanitized, "kite ticker read error");
                                 connected = false;
                             }
                             None => connected = false,
@@ -523,13 +606,16 @@ pub async fn spawn_order_updates_with(
                     }
                 }
             }
-            if !connected {
-                // Retry epoch with capped doubling backoff.
-                delay = (delay * 2).min(config.max_backoff);
+            if !connected && attempt < config.max_attempts {
                 tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(config.max_backoff);
             }
         }
-        // Exhausted — close the frame channel; consumers surface Transport.
+        if let Some(ready) = ready.take() {
+            let _ = ready.send(Err(last_err.unwrap_or_else(|| {
+                BrokerError::Transport("kite ticker connect attempts exhausted".into())
+            })));
+        }
         drop(tx);
     });
 

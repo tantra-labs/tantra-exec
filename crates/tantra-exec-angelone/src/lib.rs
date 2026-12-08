@@ -4,8 +4,8 @@
 //! Angel One SmartAPI 2.0 REST gateway (`https://apiconnect.angelone.in`).
 //! It consumes [`SessionTokens`] produced by `tantra_exec_auth`'s
 //! `AngelOneSmartLogin` flow (access token for REST, feed token for the
-//! SmartStream order feed) and speaks the documented SmartAPI envelope
-//! (`status` / `message` / `errorcode` / `data`).
+//! SmartStream order feed) or a rotating [`TokenProvider`], and speaks the
+//! documented SmartAPI envelope (`status` / `message` / `errorcode` / `data`).
 //!
 //! Every outbound price, trigger and quantity is serialized as an exact
 //! decimal string (`format_fixed_exact` / `quantity_to_u32_exact`) — no
@@ -21,6 +21,8 @@ pub mod ws;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -29,11 +31,12 @@ use tantra_core::{
     Quantity, TimeInForce,
 };
 use tantra_exec_auth::tokens::SessionTokens;
+use tantra_exec_auth::{StaticTokenProvider, TokenProvider};
 use tantra_exec_core::decimal::{format_fixed_exact, quantity_to_u32_exact};
 use tantra_exec_core::wire;
 use tantra_exec_core::{
-    BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition, BrokerRateCatalog,
-    DecodedOrderTag, OrderSnapshot, OrderTag, PositionSide, RateLimitedBroker,
+    BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition, DecodedOrderTag,
+    InstrumentSpec, OrderSnapshot, PositionSide, RateLimitedBroker, ValidatedOrder,
 };
 use tantra_exec_core::{Product, ProductCodes};
 
@@ -76,14 +79,34 @@ fn order_price_legs(order_type: &OrderType) -> Result<(String, String), BrokerEr
     })
 }
 
-/// Build the SmartAPI `placeOrder` JSON payload for a canonical order.
+/// Build the SmartAPI `placeOrder` JSON payload for a canonical order using the
+/// default [`InstrumentSpec`] for the exchange.
 ///
 /// Prices and triggers are exact 2-scale decimal strings, quantity is a u32,
 /// and the `symboltoken` falls back to the symbol when no token is attached.
 /// Every placement carries the idempotent 20-char Base32 correlation `tag`
 /// derived from [`OrderRequest::client_order_id`].
 pub fn build_order_payload(req: &OrderRequest, product: Product) -> Result<Value, BrokerError> {
-    let quantity = quantity_to_u32_exact(req.quantity.value())?;
+    let spec = InstrumentSpec::default_for(&req.instrument);
+    build_order_payload_with_spec(req, product, &spec)
+}
+
+/// Build the SmartAPI `placeOrder` JSON payload validated against `spec`.
+pub fn build_order_payload_with_spec(
+    req: &OrderRequest,
+    product: Product,
+    spec: &InstrumentSpec,
+) -> Result<Value, BrokerError> {
+    let validated = ValidatedOrder::validate(req.clone(), spec)?;
+    build_validated_order_payload(&validated, product)
+}
+
+fn build_validated_order_payload(
+    validated: &ValidatedOrder,
+    product: Product,
+) -> Result<Value, BrokerError> {
+    let req = validated.as_request();
+    let quantity = validated.quantity_u32();
     let ordertype = order_type_token(&req.order_type);
     let (price, triggerprice) = order_price_legs(&req.order_type)?;
     let transactiontype = match &req.side {
@@ -91,8 +114,13 @@ pub fn build_order_payload(req: &OrderRequest, product: Product) -> Result<Value
         OrderSide::Sell => "SELL",
     };
     let duration = match &req.tif {
+        TimeInForce::Day => "DAY",
         TimeInForce::Ioc => "IOC",
-        _ => "DAY",
+        TimeInForce::Gtc => {
+            return Err(BrokerError::InvalidRequest(
+                "TimeInForce::Gtc is not supported by Angel One SmartAPI; use Day or Ioc".into(),
+            ));
+        }
     };
     let symboltoken = req
         .instrument
@@ -114,7 +142,7 @@ pub fn build_order_payload(req: &OrderRequest, product: Product) -> Result<Value
         "disclosedquantity": "0",
         "duration": duration,
     });
-    payload["tag"] = Value::String(OrderTag::from_request(req).wire_tag_20());
+    payload["tag"] = Value::String(validated.wire_tag_for_broker("angelone"));
     Ok(payload)
 }
 
@@ -125,6 +153,7 @@ pub fn build_order_payload(req: &OrderRequest, product: Product) -> Result<Value
 fn map_envelope_error(message: &str, errorcode: &str) -> BrokerError {
     let needle = format!("{message} {errorcode}").to_lowercase();
     if needle.contains("401")
+        || needle.contains("403")
         || needle.contains("token")
         || needle.contains("unauthor")
         || needle.contains("session")
@@ -263,17 +292,36 @@ fn parse_order_snapshot(row: &Value) -> Result<OrderSnapshot, BrokerError> {
 /// Angel One SmartAPI 2.0 [`BrokerExecutor`].
 ///
 /// All REST calls carry the SmartAPI header set built from the authenticated
-/// session tokens and static credentials; the wire envelope is decoded to
-/// [`BrokerError`] on application-level rejections.
+/// session tokens (or rotating [`TokenProvider`]) and static credentials; the
+/// wire envelope is decoded to [`BrokerError`] on application-level rejections.
 pub struct AngelOneExecutor {
     client: reqwest::Client,
     base_url: String,
     access_token: tantra_core::SecretString,
     feed_token: Option<tantra_core::SecretString>,
+    token_provider: Arc<dyn TokenProvider>,
+    instrument_specs: HashMap<InstrumentId, InstrumentSpec>,
     client_code: String,
     api_key: String,
     expires_at: DateTime<Utc>,
     default_product: Product,
+}
+
+impl std::fmt::Debug for AngelOneExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AngelOneExecutor")
+            .field("base_url", &self.base_url)
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "feed_token",
+                &self.feed_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("client_code", &self.client_code)
+            .field("api_key", &self.api_key)
+            .field("expires_at", &self.expires_at)
+            .field("default_product", &self.default_product)
+            .finish()
+    }
 }
 
 impl AngelOneExecutor {
@@ -292,6 +340,9 @@ impl AngelOneExecutor {
         api_key: impl Into<String>,
         tokens: &SessionTokens,
     ) -> Self {
+        let provider: Arc<dyn TokenProvider> = Arc::new(StaticTokenProvider::new(
+            tokens.access_token.expose_secret(),
+        ));
         Self {
             client: reqwest::Client::builder()
                 .timeout(Self::REQUEST_TIMEOUT)
@@ -300,9 +351,34 @@ impl AngelOneExecutor {
             base_url: DEFAULT_BASE_URL.to_string(),
             access_token: tokens.access_token.clone(),
             feed_token: tokens.feed_token.clone(),
+            token_provider: provider,
+            instrument_specs: HashMap::new(),
             client_code: client_code.into(),
             api_key: api_key.into(),
             expires_at: tokens.expires_at,
+            default_product: Product::Delivery,
+        }
+    }
+
+    /// Build the executor backed by a rotating [`TokenProvider`].
+    pub fn with_token_provider(
+        client_code: impl Into<String>,
+        api_key: impl Into<String>,
+        token_provider: Arc<dyn TokenProvider>,
+    ) -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(Self::REQUEST_TIMEOUT)
+                .build()
+                .expect("reqwest client builds without a TLS backend failure"),
+            base_url: DEFAULT_BASE_URL.to_string(),
+            access_token: tantra_core::SecretString::new(""),
+            feed_token: None,
+            token_provider,
+            instrument_specs: HashMap::new(),
+            client_code: client_code.into(),
+            api_key: api_key.into(),
+            expires_at: Utc::now(),
             default_product: Product::Delivery,
         }
     }
@@ -329,6 +405,20 @@ impl AngelOneExecutor {
         self
     }
 
+    /// Register an explicit [`InstrumentSpec`] (tick size + lot size) for validation.
+    pub fn with_instrument_spec(mut self, instrument: InstrumentId, spec: InstrumentSpec) -> Self {
+        self.instrument_specs.insert(instrument, spec);
+        self
+    }
+
+    /// Effective [`InstrumentSpec`] for `instrument`, falling back to exchange defaults.
+    pub fn spec_for(&self, instrument: &InstrumentId) -> InstrumentSpec {
+        self.instrument_specs
+            .get(instrument)
+            .copied()
+            .unwrap_or_else(|| InstrumentSpec::default_for(instrument))
+    }
+
     /// Feed token for the SmartStream order feed.
     pub fn feed_token(&self) -> Option<&str> {
         self.feed_token
@@ -349,9 +439,9 @@ impl AngelOneExecutor {
     }
 
     /// Wrap the executor in a token-bucket rate limiter using the verified
-    /// Angel One 10 requests/second preset.
+    /// Angel One rate-limit preset.
     pub fn rate_limited(self) -> Result<RateLimitedBroker<Self>, BrokerError> {
-        RateLimitedBroker::with_config(self, BrokerRateCatalog::for_broker("angelone"))
+        RateLimitedBroker::preset(self)
     }
 
     /// Build a request with the documented SmartAPI header set.
@@ -360,11 +450,13 @@ impl AngelOneExecutor {
         method: reqwest::Method,
         path: &str,
         body: Option<Value>,
+        access_token: &str,
     ) -> reqwest::RequestBuilder {
+        let _ = &self.access_token;
         let mut builder = self
             .client
             .request(method, format!("{}{}", self.base_url, path))
-            .bearer_auth(self.access_token.expose_secret())
+            .bearer_auth(access_token)
             .header("X-ClientCode", &self.client_code)
             .header("X-ApiKey", &self.api_key)
             .header("X-ClientLocalIP", "127.0.0.1")
@@ -382,8 +474,9 @@ impl AngelOneExecutor {
 
     /// Execute a SmartAPI call and return the decoded `data` field.
     ///
-    /// HTTP 401/429 map to auth / rate-limit errors; a non-`true` envelope
-    /// `status` maps through [`map_envelope_error`].
+    /// HTTP 401/403/429 map to auth / rate-limit errors with single-flight token
+    /// refresh + one retry; a non-`true` envelope `status` maps through
+    /// [`map_envelope_error`].
     async fn call(
         &self,
         method: reqwest::Method,
@@ -400,7 +493,52 @@ impl AngelOneExecutor {
         body: Option<Value>,
         ambiguous_on_io_err: Option<Uuid>,
     ) -> Result<Value, BrokerError> {
-        let response = match self.request(method, path, body).send().await {
+        let tokens = self
+            .token_provider
+            .current()
+            .await
+            .map_err(|e| BrokerError::Auth(format!("angelone token provider failed: {e}")))?;
+        let first_token = tokens.access_token.expose_secret().to_string();
+
+        match self
+            .send_once(
+                method.clone(),
+                path,
+                body.clone(),
+                ambiguous_on_io_err,
+                &first_token,
+            )
+            .await
+        {
+            Err(BrokerError::Auth(first_err)) => {
+                match self
+                    .token_provider
+                    .refresh_after_auth_failure(&first_token)
+                    .await
+                {
+                    Ok(refreshed) => {
+                        let next_token = refreshed.access_token.expose_secret().to_string();
+                        self.send_once(method, path, body, ambiguous_on_io_err, &next_token)
+                            .await
+                    }
+                    Err(refresh_err) => Err(BrokerError::Auth(format!(
+                        "{first_err}; token refresh failed: {refresh_err}"
+                    ))),
+                }
+            }
+            other => other,
+        }
+    }
+
+    async fn send_once(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        ambiguous_on_io_err: Option<Uuid>,
+        access_token: &str,
+    ) -> Result<Value, BrokerError> {
+        let response = match self.request(method, path, body, access_token).send().await {
             Ok(resp) => resp,
             Err(e) => {
                 if e.is_connect() {
@@ -437,10 +575,11 @@ impl AngelOneExecutor {
             })?;
         let text = String::from_utf8_lossy(&bytes);
 
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(BrokerError::Auth(
-                "angelone session token rejected (HTTP 401)".into(),
-            ));
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(BrokerError::Auth(format!(
+                "angelone session token rejected (HTTP {})",
+                status.as_u16()
+            )));
         }
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err(BrokerError::RateLimited(
@@ -520,7 +659,14 @@ impl BrokerExecutor for AngelOneExecutor {
     }
 
     async fn place_order(&self, req: OrderRequest) -> Result<OrderAck, BrokerError> {
-        let payload = build_order_payload(&req, self.default_product)?;
+        let spec = self.spec_for(&req.instrument);
+        let validated = ValidatedOrder::validate(req, &spec)?;
+        self.place_validated_order(validated).await
+    }
+
+    async fn place_validated_order(&self, order: ValidatedOrder) -> Result<OrderAck, BrokerError> {
+        let payload = build_validated_order_payload(&order, self.default_product)?;
+        let req = order.into_inner();
         let data = self
             .call_with_idempotency(
                 reqwest::Method::POST,

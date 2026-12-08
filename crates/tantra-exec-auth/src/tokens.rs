@@ -1,5 +1,5 @@
-//! Session token caching, expiry accounting, and the zero-touch daily
-//! pre-market refresh scheduler (08:30 IST default).
+//! Session token caching, expiry accounting, single-flight [`TokenProvider`],
+//! and the zero-touch daily pre-market refresh scheduler (08:30 IST default).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, NaiveTime, TimeZone, Utc};
 use tantra_core::SecretString;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::credentials::{BrokerName, CredentialStore};
 use crate::error::AuthError;
@@ -45,6 +45,158 @@ impl SessionTokens {
     /// refresh for the pre-market window.
     pub fn expires_within(&self, now: DateTime<Utc>, buffer: ChronoDuration) -> bool {
         self.expires_at - now <= buffer
+    }
+}
+
+/// Async token-lifecycle port injected into REST executors and WebSocket streams.
+#[async_trait]
+pub trait TokenProvider: Send + Sync {
+    /// Obtain a currently valid [`SessionTokens`], performing a single-flight
+    /// login/refresh when cached tokens are missing or expired.
+    async fn current(&self) -> Result<SessionTokens, AuthError>;
+
+    /// Evict cached tokens (e.g. after an external 401/403 revocation signal).
+    async fn invalidate(&self);
+
+    /// Invalidate cached tokens and mint a fresh session under single-flight locking.
+    async fn force_refresh(&self) -> Result<SessionTokens, AuthError>;
+
+    /// Single-flight recovery when a caller observes `BrokerError::Auth` while
+    /// presenting `failed_access_token`: if another task already rotated the
+    /// session beyond `failed_access_token`, returns the already-rotated token
+    /// without double-logging in; otherwise performs one [`Self::force_refresh`].
+    async fn refresh_after_auth_failure(
+        &self,
+        failed_access_token: &str,
+    ) -> Result<SessionTokens, AuthError> {
+        let current = self.current().await?;
+        if current.access_token.expose_secret() != failed_access_token {
+            return Ok(current);
+        }
+        self.force_refresh().await
+    }
+}
+
+/// Non-refreshable static token provider (used for legacy `new(key, token)` constructors
+/// and deterministic fixture tests).
+#[derive(Debug)]
+pub struct StaticTokenProvider {
+    tokens: RwLock<SessionTokens>,
+}
+
+impl StaticTokenProvider {
+    /// Wrap a static bearer/access token (does not support automatic re-login).
+    pub fn new(access_token: impl Into<String>) -> Self {
+        let now = Utc::now();
+        Self {
+            tokens: RwLock::new(SessionTokens {
+                access_token: SecretString::new(access_token),
+                refresh_token: None,
+                feed_token: None,
+                issued_at: now,
+                expires_at: now + ChronoDuration::days(365),
+            }),
+        }
+    }
+
+    /// Wrap an explicit [`SessionTokens`] value (including optional feed token).
+    pub fn from_tokens(tokens: SessionTokens) -> Self {
+        Self {
+            tokens: RwLock::new(tokens),
+        }
+    }
+}
+
+#[async_trait]
+impl TokenProvider for StaticTokenProvider {
+    async fn current(&self) -> Result<SessionTokens, AuthError> {
+        Ok(self.tokens.read().await.clone())
+    }
+
+    async fn invalidate(&self) {}
+
+    async fn force_refresh(&self) -> Result<SessionTokens, AuthError> {
+        Err(AuthError::Config(
+            "static token provider cannot refresh an expired session".into(),
+        ))
+    }
+
+    async fn refresh_after_auth_failure(
+        &self,
+        _failed_access_token: &str,
+    ) -> Result<SessionTokens, AuthError> {
+        self.force_refresh().await
+    }
+}
+
+/// Single-flight [`TokenProvider`] backed by [`SessionManager`] and an injectable clock.
+pub struct SessionTokenProvider {
+    broker: BrokerName,
+    manager: Arc<SessionManager>,
+    clock: ClockFn,
+    singleflight: Mutex<()>,
+}
+
+impl std::fmt::Debug for SessionTokenProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionTokenProvider")
+            .field("broker", &self.broker)
+            .finish()
+    }
+}
+
+impl SessionTokenProvider {
+    /// Construct a provider using `Utc::now`.
+    pub fn new(broker: BrokerName, manager: Arc<SessionManager>) -> Self {
+        Self::with_clock(broker, manager, Arc::new(Utc::now))
+    }
+
+    /// Construct a provider with a deterministic clock (`tests`).
+    pub fn with_clock(broker: BrokerName, manager: Arc<SessionManager>, clock: ClockFn) -> Self {
+        Self {
+            broker,
+            manager,
+            clock,
+            singleflight: Mutex::new(()),
+        }
+    }
+}
+
+#[async_trait]
+impl TokenProvider for SessionTokenProvider {
+    async fn current(&self) -> Result<SessionTokens, AuthError> {
+        let now = (self.clock)();
+        if let Some(tokens) = self.manager.cache().valid(self.broker, now).await {
+            return Ok(tokens);
+        }
+        let _guard = self.singleflight.lock().await;
+        let now = (self.clock)();
+        self.manager.session(self.broker, now).await
+    }
+
+    async fn invalidate(&self) {
+        let _guard = self.singleflight.lock().await;
+        self.manager.cache().invalidate(self.broker).await;
+    }
+
+    async fn force_refresh(&self) -> Result<SessionTokens, AuthError> {
+        let _guard = self.singleflight.lock().await;
+        let now = (self.clock)();
+        self.manager.force_refresh(self.broker, now).await
+    }
+
+    async fn refresh_after_auth_failure(
+        &self,
+        failed_access_token: &str,
+    ) -> Result<SessionTokens, AuthError> {
+        let _guard = self.singleflight.lock().await;
+        let now = (self.clock)();
+        if let Some(cached) = self.manager.cache().valid(self.broker, now).await
+            && cached.access_token.expose_secret() != failed_access_token
+        {
+            return Ok(cached);
+        }
+        self.manager.force_refresh(self.broker, now).await
     }
 }
 
@@ -96,22 +248,17 @@ pub const IST_OFFSET_SECS: i64 = 5 * 3600 + 30 * 60;
 /// The next `HH:MM` IST wall-clock instant strictly after `now`, expressed in UTC.
 ///
 /// Used for the 08:30 IST pre-market bootstrap and for broker token expiry
-/// anchors (e.g. SmartAPI 03:30 IST roll-off).
+/// anchors (Zerodha 06:00 IST, Upstox 03:30 IST, Angel One 05:00 IST).
 pub fn next_ist_run(now: DateTime<Utc>, hour_ist: u32, minute_ist: u32) -> DateTime<Utc> {
     let target_ist = NaiveTime::from_hms_opt(hour_ist.clamp(0, 23), minute_ist.clamp(0, 59), 0)
         .unwrap_or_default();
-    // Shift into IST frame, locate the candidate wall-clock slot on today's
-    // IST date, then convert back to UTC.
     let now_ist = now + ChronoDuration::seconds(IST_OFFSET_SECS);
     let candidate_ist = now_ist
         .date_naive()
         .and_time(target_ist)
         .and_local_timezone(Utc)
         .single()
-        .unwrap_or_else(|| {
-            // Naive datetime arithmetic modulo tzdb edge cases (IST has none).
-            Utc.from_utc_datetime(&now_ist.date_naive().and_time(target_ist))
-        });
+        .unwrap_or_else(|| Utc.from_utc_datetime(&now_ist.date_naive().and_time(target_ist)));
     let candidate_utc = candidate_ist - ChronoDuration::seconds(IST_OFFSET_SECS);
     if candidate_utc > now {
         candidate_utc
@@ -135,7 +282,8 @@ pub trait SessionRefresher: Send + Sync {
 /// Session facade wiring credentials, login flows, and the token cache.
 ///
 /// `session(broker)` returns a cached, valid session or performs the full
-/// headless login (persisting refreshed tokens back through the cache).
+/// headless login (clamping expiry to the broker's documented IST anchor and
+/// persisting refreshed tokens back through the cache).
 pub struct SessionManager {
     store: Arc<dyn CredentialStore>,
     flows: HashMap<String, Arc<dyn LoginFlow>>,
@@ -186,7 +334,7 @@ impl SessionManager {
         self.flows.get(broker.as_str())
     }
 
-    /// Obtain a valid session: cache first, headless login second.
+    /// Obtain a valid session: cache first, persistent store second, headless login third.
     pub async fn session(
         &self,
         broker: BrokerName,
@@ -198,14 +346,14 @@ impl SessionManager {
 
         if let Some(sessions) = &self.sessions {
             match sessions.load(broker).await {
-                Ok(Some(tokens))
-                    if !tokens.is_expired(now)
-                        && !tokens.expires_within(now, self.refresh_buffer) =>
-                {
-                    self.cache.store(broker, tokens.clone()).await;
-                    return Ok(tokens);
+                Ok(Some(mut tokens)) => {
+                    tokens.expires_at = broker.clamp_expiry(now, tokens.expires_at);
+                    if !tokens.is_expired(now) && !tokens.expires_within(now, self.refresh_buffer) {
+                        self.cache.store(broker, tokens.clone()).await;
+                        return Ok(tokens);
+                    }
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(e) => tracing::warn!(
                     error = %e,
                     broker = broker.as_str(),
@@ -231,7 +379,8 @@ impl SessionManager {
             .await?
             .ok_or_else(|| AuthError::CredentialNotFound(broker.as_str().into()))?;
 
-        let tokens = flow.login(&creds, now).await?;
+        let mut tokens = flow.login(&creds, now).await?;
+        tokens.expires_at = broker.clamp_expiry(now, tokens.expires_at);
         self.cache.store(broker, tokens.clone()).await;
         if let Some(sessions) = &self.sessions
             && let Err(e) = sessions.save(broker, &tokens).await
@@ -307,7 +456,6 @@ impl DailyRefreshScheduler {
             BrokerName::Upstox,
             BrokerName::AngelOne,
         ] {
-            // Only refresh brokers that have registered flows & credentials.
             if self.manager.flow(broker).is_none() {
                 continue;
             }

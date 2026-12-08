@@ -25,6 +25,37 @@ pub enum BrokerName {
 }
 
 impl BrokerName {
+    /// Documented daily IST session expiry anchor `(hour_ist, minute_ist)`:
+    /// - Zerodha: 06:00 IST
+    /// - Upstox: 03:30 IST
+    /// - Angel One: 05:00 IST
+    pub const fn expiry_anchor_ist(self) -> (u32, u32) {
+        match self {
+            Self::Zerodha => (6, 0),
+            Self::Upstox => (3, 30),
+            Self::AngelOne => (5, 0),
+        }
+    }
+
+    /// Next UTC expiration timestamp matching this broker's IST daily anchor strictly after `now`.
+    pub fn next_expiry_at(
+        self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> chrono::DateTime<chrono::Utc> {
+        let (h, m) = self.expiry_anchor_ist();
+        crate::tokens::next_ist_run(now, h, m)
+    }
+
+    /// Clamp a login-reported `expires_at` so a session never outlives the
+    /// broker's documented daily IST expiry anchor.
+    pub fn clamp_expiry(
+        self,
+        now: chrono::DateTime<chrono::Utc>,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> chrono::DateTime<chrono::Utc> {
+        expires_at.min(self.next_expiry_at(now))
+    }
+
     /// Canonical adapter identifier ("zerodha", "upstox", "angelone").
     pub fn as_str(self) -> &'static str {
         match self {

@@ -27,7 +27,7 @@ use tantra_exec_core::{
     BrokerError, BrokerExecutionEvent, BrokerExecutor, CorrelationKey, ExecutionStream,
     InMemoryOrderCorrelationStore, OrderCorrelationStore,
 };
-use tantra_exec_zerodha::{KiteTickerOrderStream, ZerodhaExecutor};
+use tantra_exec_zerodha::{KiteTickerOrderStream, WS_FRAME_CHANNEL_CAPACITY, ZerodhaExecutor};
 
 async fn spawn_mock(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -173,7 +173,7 @@ async fn conformance_server_downtime_503() {
 #[tokio::test]
 async fn conformance_complete_fill_golden_conversion() {
     let fixture = include_str!("fixtures/fill_complete.json");
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = tokio::sync::mpsc::channel(WS_FRAME_CHANNEL_CAPACITY);
     let store = std::sync::Arc::new(InMemoryOrderCorrelationStore::default());
     store
         .record(
@@ -183,7 +183,7 @@ async fn conformance_complete_fill_golden_conversion() {
         .unwrap();
     let mut stream = KiteTickerOrderStream::new(rx).with_correlation_store(store, "acct");
 
-    tx.send(fixture.to_string()).unwrap();
+    tx.send(fixture.to_string()).await.unwrap();
     let event = stream.next_event().await.expect("fill event");
 
     match event {
@@ -204,7 +204,7 @@ async fn conformance_complete_fill_golden_conversion() {
 #[tokio::test]
 async fn conformance_partial_fill_golden_conversion() {
     let fixture = include_str!("fixtures/fill_partial.json");
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = tokio::sync::mpsc::channel(WS_FRAME_CHANNEL_CAPACITY);
     let store = std::sync::Arc::new(InMemoryOrderCorrelationStore::default());
     store
         .record(
@@ -214,7 +214,7 @@ async fn conformance_partial_fill_golden_conversion() {
         .unwrap();
     let mut stream = KiteTickerOrderStream::new(rx).with_correlation_store(store, "acct");
 
-    tx.send(fixture.to_string()).unwrap();
+    tx.send(fixture.to_string()).await.unwrap();
     let event = stream.next_event().await.expect("partial fill event");
 
     match event {

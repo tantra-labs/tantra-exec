@@ -4,8 +4,9 @@
 //! order-update frames to the client authenticated with the `feed_token` from
 //! the SmartAPI session. This module mirrors the `UpstoxOrderStream` shape:
 //! [`AngelOneOrderStream`] is an [`ExecutionStream`] fed by text frames from
-//! an unbounded channel (testable offline), and `spawn_order_updates` drives
-//! the live socket with a reconnect/backoff loop and ping keepalive.
+//! a bounded channel (testable offline), and [`spawn_order_updates`] /
+//! [`spawn_order_updates_with_provider`] drives the live socket with
+//! per-reconnect [`TokenProvider`] refresh, backoff, and ping keepalive.
 //!
 //! Fills are delta-tracked on `filledqty`: a `COMPLETE`/partial-fill frame
 //! only emits a [`BrokerExecutionEvent::Fill`] when the cumulative filled
@@ -25,6 +26,7 @@ use tokio::sync::mpsc;
 use tantra_core::{
     FillReport, InstrumentId, Money, OrderAck, OrderSide, OrderStatus, Price, Quantity,
 };
+use tantra_exec_auth::{StaticTokenProvider, TokenProvider};
 use tantra_exec_core::wire;
 use tantra_exec_core::{
     BrokerError, BrokerExecutionEvent, CorrelationKey, DecodedOrderTag, ExecutionStream,
@@ -33,6 +35,9 @@ use tantra_exec_core::{
 
 /// Default SmartStream order-update feed endpoint.
 pub const ANGEL_WS_URL: &str = "wss://smartapisocket.angelone.in/smartstream";
+
+/// Bounded inbound frame buffer capacity for WS order streams.
+pub const WS_FRAME_CHANNEL_CAPACITY: usize = 1024;
 
 /// One order update from the SmartStream feed.
 ///
@@ -167,9 +172,9 @@ fn feed_fill_price(update: &AngelOneFeedUpdate) -> Option<Price> {
 ///
 /// Delta-tracks cumulative `filled_quantity` exactly like the Upstox/Zerodha
 /// streams, and supports injectable broker-order-id → client-correlation
-/// resolution.
+/// resolution over a bounded channel.
 pub struct AngelOneOrderStream {
-    frame_rx: mpsc::UnboundedReceiver<String>,
+    frame_rx: mpsc::Receiver<String>,
     pending: VecDeque<BrokerExecutionEvent>,
     fills: HashMap<String, u64>,
     correlation: Option<(Arc<dyn OrderCorrelationStore>, String)>,
@@ -177,8 +182,8 @@ pub struct AngelOneOrderStream {
 }
 
 impl AngelOneOrderStream {
-    /// Stream fed by text frames from a channel.
-    pub fn new(frame_rx: mpsc::UnboundedReceiver<String>) -> Self {
+    /// Stream fed by text frames from a bounded channel.
+    pub fn new(frame_rx: mpsc::Receiver<String>) -> Self {
         Self {
             frame_rx,
             pending: VecDeque::new(),
@@ -398,7 +403,9 @@ impl ExecutionStream for AngelOneOrderStream {
 /// Feed connection behaviour knobs.
 #[derive(Debug, Clone)]
 pub struct FeedConnectConfig {
-    /// SmartAPI `feed_token` (Authorization: Bearer …) on the handshake.
+    /// WebSocket URL root (defaults to [`ANGEL_WS_URL`]).
+    pub ws_url: String,
+    /// SmartAPI `feed_token` (Authorization: Bearer …) on the handshake when not using a provider.
     pub feed_token: tantra_core::SecretString,
     /// Max reconnect attempts per epoch.
     pub max_attempts: u32,
@@ -410,15 +417,25 @@ pub struct FeedConnectConfig {
     pub keepalive: Duration,
 }
 
+impl Default for FeedConnectConfig {
+    fn default() -> Self {
+        Self {
+            ws_url: ANGEL_WS_URL.to_string(),
+            feed_token: tantra_core::SecretString::new(""),
+            max_attempts: 8,
+            backoff: Duration::from_secs(2),
+            max_backoff: Duration::from_secs(30),
+            keepalive: Duration::from_secs(5),
+        }
+    }
+}
+
 impl FeedConnectConfig {
     /// Config with production defaults for the given feed token.
     pub fn new(feed_token: impl Into<String>) -> Self {
         Self {
             feed_token: tantra_core::SecretString::new(feed_token),
-            max_attempts: 8,
-            backoff: Duration::from_secs(2),
-            max_backoff: Duration::from_secs(30),
-            keepalive: Duration::from_secs(5),
+            ..Self::default()
         }
     }
 }
@@ -432,12 +449,24 @@ pub async fn spawn_order_updates(feed_token: &str) -> Result<AngelOneOrderStream
 pub async fn spawn_order_updates_with(
     config: FeedConnectConfig,
 ) -> Result<AngelOneOrderStream, BrokerError> {
+    let provider: Arc<dyn TokenProvider> =
+        Arc::new(StaticTokenProvider::new(config.feed_token.expose_secret()));
+    spawn_order_updates_with_provider(provider, config).await
+}
+
+/// Connect to SmartStream fetching fresh session tokens from `token_provider`
+/// (using `feed_token` when present, falling back to `access_token`) on every
+/// connect attempt and reconnect epoch over a bounded frame channel.
+pub async fn spawn_order_updates_with_provider(
+    token_provider: Arc<dyn TokenProvider>,
+    config: FeedConnectConfig,
+) -> Result<AngelOneOrderStream, BrokerError> {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION as WS_AUTH;
 
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let reconnected = Arc::new(AtomicBool::new(false));
     let reconnected_task = Arc::clone(&reconnected);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), BrokerError>>();
@@ -445,37 +474,74 @@ pub async fn spawn_order_updates_with(
     tokio::spawn(async move {
         let mut delay = config.backoff;
         let mut ready = Some(ready_tx);
+        let mut last_err: Option<BrokerError> = None;
+
         for attempt in 1..=config.max_attempts {
+            let tokens = match token_provider.current().await {
+                Ok(t) => t,
+                Err(err) => {
+                    let msg = format!("angelone feed token fetch failed: {err}");
+                    if attempt == config.max_attempts
+                        && let Some(ready) = ready.take()
+                    {
+                        let _ = ready.send(Err(BrokerError::Auth(msg)));
+                    } else {
+                        last_err = Some(BrokerError::Auth(msg));
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(config.max_backoff);
+                    continue;
+                }
+            };
+            let feed_tok = tokens
+                .feed_token
+                .as_ref()
+                .unwrap_or(&tokens.access_token)
+                .expose_secret()
+                .to_string();
+
             let connect = || async {
-                let mut request = ANGEL_WS_URL.into_client_request().map_err(|e| {
+                let mut request = config.ws_url.as_str().into_client_request().map_err(|e| {
                     BrokerError::Transport(format!("angelone feed request build: {e}"))
                 })?;
                 request.headers_mut().insert(
                     WS_AUTH,
-                    format!("Bearer {}", config.feed_token.expose_secret())
-                        .parse()
-                        .map_err(|e| {
-                            BrokerError::Auth(format!("angelone feed auth header: {e}"))
-                        })?,
+                    format!("Bearer {feed_tok}").parse().map_err(|e| {
+                        BrokerError::Auth(format!("angelone feed auth header: {e}"))
+                    })?,
                 );
-                let (ws, _) = tokio_tungstenite::connect_async(request)
-                    .await
-                    .map_err(|err| {
-                        BrokerError::Transport(format!("angelone feed connect failed: {err}"))
-                    })?;
-                Ok(ws)
+                match tokio_tungstenite::connect_async(request).await {
+                    Ok((ws, _)) => Ok(ws),
+                    Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                        if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 =>
+                    {
+                        token_provider.invalidate().await;
+                        Err(BrokerError::Auth(format!(
+                            "angelone feed auth rejected: HTTP {}",
+                            resp.status()
+                        )))
+                    }
+                    Err(err) => Err(BrokerError::Transport(format!(
+                        "angelone feed connect failed: {err}"
+                    ))),
+                }
             };
             let socket = match connect().await {
                 Ok(socket) => socket,
                 Err(err) => {
-                    if let Some(ready) = ready.take() {
-                        let _ = ready.send(Err(err));
-                    }
+                    let is_auth = matches!(err, BrokerError::Auth(_));
                     tracing::warn!(
                         attempt,
                         "angelone feed connect failed; retrying in {:?}",
                         delay
                     );
+                    if (!is_auth || attempt == config.max_attempts)
+                        && let Some(ready) = ready.take()
+                    {
+                        let _ = ready.send(Err(err));
+                    } else {
+                        last_err = Some(err);
+                    }
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(config.max_backoff);
                     continue;
@@ -486,6 +552,8 @@ pub async fn spawn_order_updates_with(
             } else {
                 reconnected_task.store(true, Ordering::Release);
             }
+            delay = config.backoff;
+
             let (mut write, mut read) = socket.split();
             let mut keepalive = tokio::time::interval(config.keepalive);
             let mut connected = true;
@@ -499,7 +567,7 @@ pub async fn spawn_order_updates_with(
                     frame = read.next() => {
                         match frame {
                             Some(Ok(Message::Text(text))) => {
-                                if tx.send(text.to_string()).is_err() {
+                                if tx.send(text.to_string()).await.is_err() {
                                     connected = false;
                                 }
                             }
@@ -515,8 +583,15 @@ pub async fn spawn_order_updates_with(
                     }
                 }
             }
-            delay = (delay * 2).min(config.max_backoff);
-            tokio::time::sleep(delay).await;
+            if !connected && attempt < config.max_attempts {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(config.max_backoff);
+            }
+        }
+        if let Some(ready) = ready.take() {
+            let _ = ready.send(Err(last_err.unwrap_or_else(|| {
+                BrokerError::Transport("angelone feed connect attempts exhausted".into())
+            })));
         }
         drop(tx);
     });

@@ -11,15 +11,17 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use tantra_core::{Exchange, OrderSide, Price};
-use tantra_exec_angelone::ws::{AngelOneOrderStream, parse_order_feed_frame};
+use tantra_exec_angelone::ws::{
+    AngelOneOrderStream, WS_FRAME_CHANNEL_CAPACITY, parse_order_feed_frame,
+};
 use tantra_exec_core::{
     BrokerError, BrokerExecutionEvent, CorrelationKey, ExecutionStream,
     InMemoryOrderCorrelationStore, OrderCorrelationStore, UnmatchedReason,
 };
 
-/// Build an executor-style stream fed by an unbounded frame channel.
-fn stream() -> (mpsc::UnboundedSender<String>, AngelOneOrderStream) {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+/// Build an executor-style stream fed by a bounded frame channel.
+fn stream() -> (mpsc::Sender<String>, AngelOneOrderStream) {
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let store = Arc::new(InMemoryOrderCorrelationStore::default());
     for oid in ["110000001", "110000002"] {
         store
@@ -75,7 +77,7 @@ fn fill_frame(order_id: &str, status: &str, filled: &str) -> String {
 #[tokio::test]
 async fn open_frame_emits_order_ack() {
     let (tx, mut stream) = stream();
-    tx.send(open_frame("110000001", "open")).unwrap();
+    tx.send(open_frame("110000001", "open")).await.unwrap();
 
     match stream.next_event().await.unwrap() {
         BrokerExecutionEvent::OrderAck(ack) => {
@@ -89,7 +91,9 @@ async fn open_frame_emits_order_ack() {
 #[tokio::test]
 async fn complete_frame_emits_fill_with_exact_fields() {
     let (tx, mut stream) = stream();
-    tx.send(fill_frame("110000001", "complete", "25")).unwrap();
+    tx.send(fill_frame("110000001", "complete", "25"))
+        .await
+        .unwrap();
 
     match stream.next_event().await.unwrap() {
         BrokerExecutionEvent::Fill(fill) => {
@@ -113,8 +117,11 @@ async fn complete_frame_emits_fill_with_exact_fields() {
 async fn partial_then_complete_emits_two_delta_fills() {
     let (tx, mut stream) = stream();
     tx.send(fill_frame("110000001", "partial fill", "10"))
+        .await
         .unwrap();
-    tx.send(fill_frame("110000001", "complete", "25")).unwrap();
+    tx.send(fill_frame("110000001", "complete", "25"))
+        .await
+        .unwrap();
 
     let first = stream.next_event().await.unwrap();
     let second = stream.next_event().await.unwrap();
@@ -133,8 +140,10 @@ async fn partial_then_complete_emits_two_delta_fills() {
 async fn duplicate_partial_fill_frame_does_not_emit() {
     let (tx, mut stream) = stream();
     tx.send(fill_frame("110000001", "partial fill", "10"))
+        .await
         .unwrap();
     tx.send(fill_frame("110000001", "partial fill", "10"))
+        .await
         .unwrap();
 
     let first = stream.next_event().await.unwrap();
@@ -148,6 +157,7 @@ async fn duplicate_partial_fill_frame_does_not_emit() {
         })
         .to_string(),
     )
+    .await
     .unwrap();
     let next = stream.next_event().await.unwrap();
     assert!(matches!(next, BrokerExecutionEvent::OrderCancelled { .. }));
@@ -164,6 +174,7 @@ async fn cancelled_frame_emits_order_cancelled() {
         })
         .to_string(),
     )
+    .await
     .unwrap();
 
     match stream.next_event().await.unwrap() {
@@ -186,6 +197,7 @@ async fn rejected_frame_emits_order_rejected() {
         })
         .to_string(),
     )
+    .await
     .unwrap();
 
     match stream.next_event().await.unwrap() {
@@ -199,11 +211,11 @@ async fn rejected_frame_emits_order_rejected() {
 
 #[tokio::test]
 async fn correlation_lookup_is_applied() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let client_id = Uuid::new_v4();
     let mut stream = AngelOneOrderStream::new(rx)
         .with_correlation_store(store_with("110000001", client_id), "acct");
-    tx.send(open_frame("110000001", "open")).unwrap();
+    tx.send(open_frame("110000001", "open")).await.unwrap();
 
     match stream.next_event().await.unwrap() {
         BrokerExecutionEvent::OrderAck(ack) => assert_eq!(ack.client_order_id, client_id),
@@ -214,8 +226,9 @@ async fn correlation_lookup_is_applied() {
 #[tokio::test]
 async fn empty_and_malformed_frames() {
     let (tx, mut stream) = stream();
-    tx.send(String::new()).unwrap();
+    tx.send(String::new()).await.unwrap();
     tx.send(serde_json::json!([open_frame_as_object("110000002", "open")]).to_string())
+        .await
         .unwrap();
 
     // Empty frame yields no event; the next frame's ack must arrive.
@@ -225,7 +238,7 @@ async fn empty_and_malformed_frames() {
     }
 
     // Malformed JSON fails the stream.
-    tx.send("not json {{{".to_string()).unwrap();
+    tx.send("not json {{{".to_string()).await.unwrap();
     let err = stream.next_event().await.unwrap_err();
     assert!(matches!(
         err,
@@ -278,9 +291,9 @@ fn store_with(oid: &str, client: uuid::Uuid) -> Arc<InMemoryOrderCorrelationStor
 
 #[tokio::test]
 async fn unknown_order_without_tag_is_unmatched_never_nil() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let mut stream = AngelOneOrderStream::new(rx);
-    tx.send(open_frame("110000001", "open")).unwrap();
+    tx.send(open_frame("110000001", "open")).await.unwrap();
     match stream.next_event().await.unwrap() {
         BrokerExecutionEvent::Unmatched(u) => {
             assert_eq!(u.order_id, "110000001");
@@ -292,11 +305,12 @@ async fn unknown_order_without_tag_is_unmatched_never_nil() {
 
 #[tokio::test]
 async fn exact_tag_attributes_and_records_in_store() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let client = uuid::Uuid::new_v4();
     let store = Arc::new(InMemoryOrderCorrelationStore::default());
     let mut stream = AngelOneOrderStream::new(rx).with_correlation_store(store.clone(), "acct");
     tx.send(tagged_open("110000001", &client.to_string()))
+        .await
         .unwrap();
     match stream.next_event().await.unwrap() {
         BrokerExecutionEvent::OrderAck(a) => assert_eq!(a.client_order_id, client),
@@ -312,12 +326,14 @@ async fn exact_tag_attributes_and_records_in_store() {
 
 #[tokio::test]
 async fn seeded_cumulative_fill_suppresses_duplicate_fill() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let client = uuid::Uuid::new_v4();
     let mut stream = AngelOneOrderStream::new(rx)
         .with_correlation_store(store_with("110000001", client), "acct");
     stream.seed_cumulative_fill("110000001", tantra_core::Quantity::from_u64(100));
-    tx.send(fill_frame("110000001", "complete", "100")).unwrap();
+    tx.send(fill_frame("110000001", "complete", "100"))
+        .await
+        .unwrap();
     drop(tx);
     assert!(matches!(
         stream.next_event().await,
@@ -327,7 +343,7 @@ async fn seeded_cumulative_fill_suppresses_duplicate_fill() {
 
 #[tokio::test]
 async fn reconnect_flag_is_taken_once() {
-    let (_tx, rx) = mpsc::unbounded_channel::<String>();
+    let (_tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let mut stream = AngelOneOrderStream::new(rx);
     assert!(!stream.take_reconnected());
     stream.reconnect_flag().store(true, Ordering::Release);
@@ -344,14 +360,14 @@ fn tagged_open(order_id: &str, tag: &str) -> String {
 
 #[tokio::test]
 async fn complete_drops_delta_tracker_so_replay_reemits_same_fill_id() {
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let tag = tantra_exec_core::OrderTag::encode_uuid_full(Uuid::new_v4());
     let mut stream = AngelOneOrderStream::new(rx);
     for _ in 0..2 {
         let mut v: serde_json::Value =
             serde_json::from_str(&fill_frame("110000001", "complete", "25")).expect("json");
         v["ordertag"] = serde_json::json!(tag);
-        tx.send(v.to_string()).unwrap();
+        tx.send(v.to_string()).await.unwrap();
     }
     let mut ids = Vec::new();
     for _ in 0..2 {
@@ -370,7 +386,7 @@ async fn fill_without_any_price_is_dropped_not_zero_priced() {
         serde_json::from_str(&fill_frame("110000001", "complete", "25")).expect("json");
     v["averageprice"] = serde_json::json!("0");
     v["price"] = serde_json::json!("0");
-    tx.send(v.to_string()).unwrap();
+    tx.send(v.to_string()).await.unwrap();
     drop(tx);
     let next = stream.next_event().await;
     assert!(

@@ -8,10 +8,10 @@
 //! # Module map
 //! - [`totp`] — RFC 6238 TOTP over Base32 seeds (SHA-1 / SHA-256)
 //! - [`crypto`] — hand-rolled SHA-1/SHA-256/HMAC/Base32/Base64/hex
-//! - [`credentials`] — [`BrokerCredentials`] + env/file/memory/keyring stores
+//! - [`credentials`] — [`BrokerCredentials`] + env/file/memory/keyring/vault stores
 //! - [`session_store`] — [`SessionStore`] port (memory + encrypted file)
 //! - [`login`] — headless login flows (Zerodha, Upstox, Angel One)
-//! - [`tokens`] — [`SessionTokens`], cache, IST scheduler
+//! - [`tokens`] — [`SessionTokens`], [`TokenProvider`], cache, IST scheduler
 //! - [`edis`] — CDSL TPIN batch pre-authorization
 
 pub mod credentials;
@@ -22,6 +22,8 @@ pub mod login;
 pub mod session_store;
 pub mod tokens;
 pub mod totp;
+#[cfg(feature = "vault")]
+pub mod vault;
 
 pub use credentials::{
     BrokerCredentials, BrokerName, CredentialStore, EnvCredentialStore, FileCredentialStore,
@@ -39,9 +41,13 @@ pub use login::{
 };
 pub use session_store::{EncryptedFileSessionStore, MemorySessionStore, SessionKey, SessionStore};
 pub use tokens::{
-    DailyRefreshScheduler, IST_OFFSET_SECS, SessionManager, SessionTokens, TokenCache, next_ist_run,
+    DailyRefreshScheduler, IST_OFFSET_SECS, SessionManager, SessionTokenProvider, SessionTokens,
+    StaticTokenProvider, TokenCache, TokenProvider, next_ist_run,
 };
 pub use totp::{Totp, TotpAlgorithm, TotpConfig, base32_decode, base32_encode};
 
 #[cfg(feature = "keyring")]
 pub use credentials::KeyringCredentialStore;
+
+#[cfg(feature = "vault")]
+pub use vault::{VaultAuth, VaultConfig, VaultCredentialStore};

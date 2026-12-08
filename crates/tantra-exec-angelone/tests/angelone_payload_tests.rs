@@ -117,12 +117,12 @@ fn symboltoken_falls_back_to_symbol_and_always_tags_client_order_id() {
         OrderSide::Buy,
         OrderType::Market,
         Quantity::from_u64(50),
-        String::new(),
+        "ALGO-FALLBACK",
     );
     let cid = order.client_order_id.as_uuid();
     let payload = build_order_payload(&order, Product::Delivery).unwrap();
     assert_eq!(payload["symboltoken"], "NIFTY24DEC24000CE");
-    // Empty algo_id still carries client_order_id tag for idempotent reconciliation.
+    // Carries client_order_id tag for idempotent reconciliation.
     let wire_tag = payload.get("tag").and_then(|v| v.as_str()).unwrap();
     assert!(DecodedOrderTag::decode(wire_tag).unwrap().matches(cid));
 }

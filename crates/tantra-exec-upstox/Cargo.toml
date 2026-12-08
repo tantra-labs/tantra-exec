@@ -19,6 +19,7 @@ tokio-tungstenite.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 tantra-core.workspace = true
+tantra-exec-auth.workspace = true
 tantra-exec-core.workspace = true
 
 [dev-dependencies]

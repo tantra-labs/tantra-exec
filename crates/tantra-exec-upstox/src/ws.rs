@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use tantra_core::{
     FillReport, InstrumentId, Money, OrderAck, OrderSide, OrderStatus, Price, Quantity,
 };
+use tantra_exec_auth::{StaticTokenProvider, TokenProvider};
 use tantra_exec_core::wire;
 use tantra_exec_core::{
     BrokerError, BrokerExecutionEvent, CorrelationKey, DecodedOrderTag, ExecutionStream,
@@ -31,6 +32,9 @@ use tantra_exec_core::{
 
 /// Default portfolio-stream-feed endpoint (base host carries the redirect).
 pub const UPSTOX_WS_URL: &str = "wss://ws.upstox.com/v2/feed/portfolio-stream-feed";
+
+/// Bounded inbound frame buffer capacity for WS order streams.
+pub const WS_FRAME_CHANNEL_CAPACITY: usize = 1024;
 
 /// One order update from the portfolio-stream feed.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -203,9 +207,9 @@ fn feed_fill_price(update: &UpstoxFeedUpdate) -> Option<Price> {
 ///
 /// Delta-tracks cumulative `filled_quantity` exactly like the Zerodha ticker
 /// stream, and supports injectable broker-order-id → client-correlation
-/// resolution.
+/// resolution over a bounded channel.
 pub struct UpstoxOrderStream {
-    frame_rx: mpsc::UnboundedReceiver<String>,
+    frame_rx: mpsc::Receiver<String>,
     pending: VecDeque<BrokerExecutionEvent>,
     fills: HashMap<String, u64>,
     correlation: Option<(Arc<dyn OrderCorrelationStore>, String)>,
@@ -213,8 +217,8 @@ pub struct UpstoxOrderStream {
 }
 
 impl UpstoxOrderStream {
-    /// Stream fed by text frames from a channel.
-    pub fn new(frame_rx: mpsc::UnboundedReceiver<String>) -> Self {
+    /// Stream fed by text frames from a bounded channel.
+    pub fn new(frame_rx: mpsc::Receiver<String>) -> Self {
         Self {
             frame_rx,
             pending: VecDeque::new(),
@@ -433,7 +437,9 @@ impl ExecutionStream for UpstoxOrderStream {
 /// Feed connection behaviour knobs.
 #[derive(Debug, Clone)]
 pub struct FeedConnectConfig {
-    /// Signed-in JWT token (Authorization: Bearer …) on the handshake.
+    /// WebSocket URL root (defaults to [`UPSTOX_WS_URL`]).
+    pub ws_url: String,
+    /// Signed-in JWT token (Authorization: Bearer …) on the handshake when not using a provider.
     pub access_token: tantra_core::SecretString,
     /// Max redirect hops for the dedicated-feed-host handshake redirect.
     pub max_redirect_hops: u32,
@@ -447,16 +453,26 @@ pub struct FeedConnectConfig {
     pub keepalive: Duration,
 }
 
-impl FeedConnectConfig {
-    /// Config with production defaults for the given access token.
-    pub fn new(access_token: impl Into<String>) -> Self {
+impl Default for FeedConnectConfig {
+    fn default() -> Self {
         Self {
-            access_token: tantra_core::SecretString::new(access_token),
+            ws_url: UPSTOX_WS_URL.to_string(),
+            access_token: tantra_core::SecretString::new(""),
             max_redirect_hops: 3,
             max_attempts: 8,
             backoff: Duration::from_secs(2),
             max_backoff: Duration::from_secs(30),
             keepalive: Duration::from_secs(5),
+        }
+    }
+}
+
+impl FeedConnectConfig {
+    /// Config with production defaults for the given access token.
+    pub fn new(access_token: impl Into<String>) -> Self {
+        Self {
+            access_token: tantra_core::SecretString::new(access_token),
+            ..Self::default()
         }
     }
 }
@@ -470,12 +486,24 @@ pub async fn spawn_order_updates(access_token: &str) -> Result<UpstoxOrderStream
 pub async fn spawn_order_updates_with(
     config: FeedConnectConfig,
 ) -> Result<UpstoxOrderStream, BrokerError> {
+    let provider: Arc<dyn TokenProvider> = Arc::new(StaticTokenProvider::new(
+        config.access_token.expose_secret(),
+    ));
+    spawn_order_updates_with_provider(provider, config).await
+}
+
+/// Connect to the Upstox portfolio stream fetching a fresh session token from
+/// `token_provider` on every attempt and reconnect epoch, over a bounded frame channel.
+pub async fn spawn_order_updates_with_provider(
+    token_provider: Arc<dyn TokenProvider>,
+    config: FeedConnectConfig,
+) -> Result<UpstoxOrderStream, BrokerError> {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION as WS_AUTH;
 
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
     let reconnected = Arc::new(AtomicBool::new(false));
     let reconnected_task = Arc::clone(&reconnected);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), BrokerError>>();
@@ -483,9 +511,28 @@ pub async fn spawn_order_updates_with(
     tokio::spawn(async move {
         let mut delay = config.backoff;
         let mut ready = Some(ready_tx);
+        let mut last_err: Option<BrokerError> = None;
+
         for attempt in 1..=config.max_attempts {
+            let tokens = match token_provider.current().await {
+                Ok(t) => t,
+                Err(err) => {
+                    let msg = format!("upstox feed token fetch failed: {err}");
+                    if attempt == config.max_attempts
+                        && let Some(ready) = ready.take()
+                    {
+                        let _ = ready.send(Err(BrokerError::Auth(msg)));
+                    } else {
+                        last_err = Some(BrokerError::Auth(msg));
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(config.max_backoff);
+                    continue;
+                }
+            };
+
             let connect = || async {
-                let mut current_url = UPSTOX_WS_URL.to_string();
+                let mut current_url = config.ws_url.clone();
                 let mut hops = 0;
                 loop {
                     let mut request = current_url.as_str().into_client_request().map_err(|e| {
@@ -493,7 +540,7 @@ pub async fn spawn_order_updates_with(
                     })?;
                     request.headers_mut().insert(
                         WS_AUTH,
-                        format!("Bearer {}", config.access_token.expose_secret())
+                        format!("Bearer {}", tokens.access_token.expose_secret())
                             .parse()
                             .map_err(|e| {
                                 BrokerError::Auth(format!("upstox feed auth header: {e}"))
@@ -503,6 +550,13 @@ pub async fn spawn_order_updates_with(
                         // Upstox documents a redirect to the dedicated feed host;
                         // tungstenite surfaces it as an HTTP-error handshake.
                         Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                            let status = response.status().as_u16();
+                            if status == 401 || status == 403 {
+                                token_provider.invalidate().await;
+                                return Err(BrokerError::Auth(format!(
+                                    "upstox feed auth rejected: HTTP {status}"
+                                )));
+                            }
                             let location = response
                                 .headers()
                                 .get("Location")
@@ -538,14 +592,19 @@ pub async fn spawn_order_updates_with(
             let socket = match connect().await {
                 Ok(ws) => ws,
                 Err(err) => {
-                    if let Some(ready) = ready.take() {
-                        let _ = ready.send(Err(err));
-                    }
+                    let is_auth = matches!(err, BrokerError::Auth(_));
                     tracing::warn!(
                         attempt,
                         "upstox feed connect failed; retrying in {:?}",
                         delay
                     );
+                    if (!is_auth || attempt == config.max_attempts)
+                        && let Some(ready) = ready.take()
+                    {
+                        let _ = ready.send(Err(err));
+                    } else {
+                        last_err = Some(err);
+                    }
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(config.max_backoff);
                     continue;
@@ -556,6 +615,8 @@ pub async fn spawn_order_updates_with(
             } else {
                 reconnected_task.store(true, Ordering::Release);
             }
+            delay = config.backoff;
+
             let (mut write, mut read) = socket.split();
             let mut keepalive = tokio::time::interval(config.keepalive);
             let mut connected = true;
@@ -569,7 +630,7 @@ pub async fn spawn_order_updates_with(
                     frame = read.next() => {
                         match frame {
                             Some(Ok(Message::Text(text))) => {
-                                if tx.send(text.to_string()).is_err() {
+                                if tx.send(text.to_string()).await.is_err() {
                                     connected = false;
                                 }
                             }
@@ -586,8 +647,15 @@ pub async fn spawn_order_updates_with(
                     }
                 }
             }
-            delay = (delay * 2).min(config.max_backoff);
-            tokio::time::sleep(delay).await;
+            if !connected && attempt < config.max_attempts {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(config.max_backoff);
+            }
+        }
+        if let Some(ready) = ready.take() {
+            let _ = ready.send(Err(last_err.unwrap_or_else(|| {
+                BrokerError::Transport("upstox feed connect attempts exhausted".into())
+            })));
         }
         drop(tx);
     });

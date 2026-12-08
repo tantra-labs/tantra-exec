@@ -27,7 +27,8 @@ pub use postback::{
 pub use postback_listener::PostbackListener;
 pub use ticker::{
     KiteTickerOrderStream, KiteTickerOrderUpdate, TICKER_WS_URL, TickerConnectConfig,
-    parse_order_update_frame, spawn_order_updates, spawn_order_updates_with,
+    WS_FRAME_CHANNEL_CAPACITY, parse_order_update_frame, redact_ws_query_secrets,
+    spawn_order_updates, spawn_order_updates_with, spawn_order_updates_with_provider,
 };
 
 use async_trait::async_trait;
@@ -37,6 +38,7 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -44,26 +46,43 @@ use tantra_core::{
     InstrumentId, Money, OrderAck, OrderRequest, OrderSide, OrderStatus, OrderType, Price,
     Quantity, TimeInForce,
 };
+use tantra_exec_auth::{StaticTokenProvider, TokenProvider};
 use tantra_exec_core::BasketMarginEstimate;
 use tantra_exec_core::decimal::{format_fixed_exact, quantity_to_u32_exact};
 use tantra_exec_core::wire;
 use tantra_exec_core::{
-    BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition, BrokerRateCatalog,
-    DecodedOrderTag, IcebergOrderExecutor, OrderSnapshot, OrderTag, PositionSide, Product,
-    ProductCodes, RateLimitedBroker,
+    BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition, DecodedOrderTag,
+    IcebergOrderExecutor, InstrumentSpec, OrderSnapshot, PositionSide, Product, ProductCodes,
+    RateLimitedBroker, ValidatedOrder,
 };
 
 /// Zerodha Kite Connect execution adapter.
 pub struct ZerodhaExecutor {
     /// Zerodha API key
     pub api_key: String,
-    /// User session access token
+    /// Initial user session access token (fallback/compatibility field)
     pub access_token: tantra_core::SecretString,
     /// Base URL (configurable for testing)
     pub base_url: String,
     /// Default product used when an order carries no explicit taxonomy choice
     pub product: Product,
+    /// Explicit TTL in minutes required when submitting `TimeInForce::Gtc` as Kite `TTL`
+    pub validity_ttl_minutes: Option<u32>,
+    token_provider: Arc<dyn TokenProvider>,
+    instrument_specs: HashMap<InstrumentId, InstrumentSpec>,
     client: reqwest::Client,
+}
+
+impl std::fmt::Debug for ZerodhaExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZerodhaExecutor")
+            .field("api_key", &self.api_key)
+            .field("access_token", &"[REDACTED]")
+            .field("base_url", &self.base_url)
+            .field("product", &self.product)
+            .field("validity_ttl_minutes", &self.validity_ttl_minutes)
+            .finish()
+    }
 }
 
 impl ZerodhaExecutor {
@@ -84,11 +103,45 @@ impl ZerodhaExecutor {
         access_token: impl Into<String>,
         base_url: impl Into<String>,
     ) -> Self {
+        let tok: String = access_token.into();
+        let provider: Arc<dyn TokenProvider> = Arc::new(StaticTokenProvider::new(tok.clone()));
         Self {
             api_key: api_key.into(),
-            access_token: tantra_core::SecretString::new(access_token),
+            access_token: tantra_core::SecretString::new(tok),
             base_url: base_url.into(),
             product: Product::Delivery,
+            validity_ttl_minutes: None,
+            token_provider: provider,
+            instrument_specs: HashMap::new(),
+            client: reqwest::Client::builder()
+                .timeout(Self::REQUEST_TIMEOUT)
+                .build()
+                .expect("reqwest client builds without a TLS backend failure"),
+        }
+    }
+
+    /// Create adapter wired to a rotating [`TokenProvider`] on the default base URL.
+    pub fn with_token_provider(
+        api_key: impl Into<String>,
+        token_provider: Arc<dyn TokenProvider>,
+    ) -> Self {
+        Self::with_base_url_and_token_provider(api_key, Self::DEFAULT_BASE_URL, token_provider)
+    }
+
+    /// Create adapter wired to a rotating [`TokenProvider`] and custom base URL.
+    pub fn with_base_url_and_token_provider(
+        api_key: impl Into<String>,
+        base_url: impl Into<String>,
+        token_provider: Arc<dyn TokenProvider>,
+    ) -> Self {
+        Self {
+            api_key: api_key.into(),
+            access_token: tantra_core::SecretString::new(""),
+            base_url: base_url.into(),
+            product: Product::Delivery,
+            validity_ttl_minutes: None,
+            token_provider,
+            instrument_specs: HashMap::new(),
             client: reqwest::Client::builder()
                 .timeout(Self::REQUEST_TIMEOUT)
                 .build()
@@ -102,6 +155,32 @@ impl ZerodhaExecutor {
         self
     }
 
+    /// Configure explicit Kite `TTL` validity duration in minutes so `TimeInForce::Gtc`
+    /// is mapped to `validity=TTL` with `validity_ttl=<minutes>`.
+    pub fn with_validity_ttl_minutes(mut self, minutes: u32) -> Result<Self, BrokerError> {
+        if minutes == 0 {
+            return Err(BrokerError::InvalidRequest(
+                "zerodha validity_ttl_minutes must be positive".into(),
+            ));
+        }
+        self.validity_ttl_minutes = Some(minutes);
+        Ok(self)
+    }
+
+    /// Register an explicit [`InstrumentSpec`] (tick size + lot size) for validation.
+    pub fn with_instrument_spec(mut self, instrument: InstrumentId, spec: InstrumentSpec) -> Self {
+        self.instrument_specs.insert(instrument, spec);
+        self
+    }
+
+    /// Effective [`InstrumentSpec`] for `instrument`, falling back to exchange defaults.
+    pub fn spec_for(&self, instrument: &InstrumentId) -> InstrumentSpec {
+        self.instrument_specs
+            .get(instrument)
+            .copied()
+            .unwrap_or_else(|| InstrumentSpec::default_for(instrument))
+    }
+
     /// Override the HTTP request timeout applied to REST calls.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.client = reqwest::Client::builder()
@@ -112,35 +191,49 @@ impl ZerodhaExecutor {
     }
 
     /// Wrap with the Kite Connect rate-limit preset (order bucket 3/s burst 3,
-    /// general bucket 10/s per official Kite Connect limits).
+    /// modify 3/s, read/general bucket 10/s per official Kite Connect limits).
     pub fn rate_limited(self) -> Result<RateLimitedBroker<Self>, BrokerError> {
-        RateLimitedBroker::with_config(self, BrokerRateCatalog::for_broker("zerodha"))
+        RateLimitedBroker::preset(self)
     }
 
-    fn auth_headers(&self) -> Result<HeaderMap, BrokerError> {
+    fn auth_headers_with_token(&self, access_token: &str) -> Result<HeaderMap, BrokerError> {
         let mut headers = HeaderMap::new();
         headers.insert("X-Kite-Version", HeaderValue::from_static("3"));
-        let auth_str = format!(
-            "token {}:{}",
-            self.api_key,
-            self.access_token.expose_secret()
-        );
+        let auth_str = format!("token {}:{}", self.api_key, access_token);
         let auth_val = HeaderValue::from_str(&auth_str)
             .map_err(|e| BrokerError::Auth(format!("invalid auth header: {e}")))?;
         headers.insert(reqwest::header::AUTHORIZATION, auth_val);
         Ok(headers)
     }
 
-    /// Convert canonical [`OrderRequest`] into a Zerodha form payload.
-    ///
-    /// All numeric fields are exact decimal strings with explicit scale:
-    /// prices and trigger prices at scale 2 (paise), quantities as positive
-    /// integral share counts. Misaligned values are rejected, never rounded.
+    /// Convert canonical [`OrderRequest`] into a Zerodha form payload using
+    /// the default [`InstrumentSpec`] for the exchange.
     pub fn build_order_payload(
         req: &OrderRequest,
         product: Product,
     ) -> Result<HashMap<&'static str, String>, BrokerError> {
-        let quantity = quantity_to_u32_exact(req.quantity.value())?;
+        let spec = InstrumentSpec::default_for(&req.instrument);
+        Self::build_order_payload_with_spec(req, product, &spec, None)
+    }
+
+    /// Convert canonical [`OrderRequest`] into a validated Zerodha form payload.
+    pub fn build_order_payload_with_spec(
+        req: &OrderRequest,
+        product: Product,
+        spec: &InstrumentSpec,
+        validity_ttl_minutes: Option<u32>,
+    ) -> Result<HashMap<&'static str, String>, BrokerError> {
+        let validated = ValidatedOrder::validate(req.clone(), spec)?;
+        Self::build_validated_order_payload(&validated, product, validity_ttl_minutes)
+    }
+
+    fn build_validated_order_payload(
+        validated: &ValidatedOrder,
+        product: Product,
+        validity_ttl_minutes: Option<u32>,
+    ) -> Result<HashMap<&'static str, String>, BrokerError> {
+        let req = validated.as_request();
+        let quantity = validated.quantity_u32();
 
         let mut form = HashMap::new();
         form.insert("tradingsymbol", req.instrument.symbol().to_string());
@@ -173,15 +266,25 @@ impl ZerodhaExecutor {
         form.insert("quantity", quantity.to_string());
         form.insert("product", product.require_token("zerodha")?.to_string());
 
-        let validity = match req.tif {
-            TimeInForce::Day => "DAY",
-            TimeInForce::Ioc => "IOC",
-            TimeInForce::Gtc => "TTL",
-        };
-        form.insert("validity", validity.to_string());
-        // Carry idempotent 20-char Base32 client_order_id correlation tag within
-        // Kite's 20-character alphanumeric tag limit.
-        form.insert("tag", OrderTag::from_request(req).wire_tag_20());
+        match req.tif {
+            TimeInForce::Day => {
+                form.insert("validity", "DAY".to_string());
+            }
+            TimeInForce::Ioc => {
+                form.insert("validity", "IOC".to_string());
+            }
+            TimeInForce::Gtc => {
+                let ttl = validity_ttl_minutes.filter(|&m| m > 0).ok_or_else(|| {
+                    BrokerError::InvalidRequest(
+                        "TimeInForce::Gtc on Zerodha requires explicit validity_ttl_minutes > 0"
+                            .into(),
+                    )
+                })?;
+                form.insert("validity", "TTL".to_string());
+                form.insert("validity_ttl", ttl.to_string());
+            }
+        }
+        form.insert("tag", validated.wire_tag_for_broker("zerodha"));
 
         Ok(form)
     }
@@ -220,10 +323,6 @@ impl ZerodhaExecutor {
         Ok(format!("[{}]", parts.join(",")))
     }
 
-    /// Send a Kite request and return the parsed JSON body.
-    ///
-    /// Transport and envelope errors are mapped through [`map_kite_error`];
-    /// non-JSON replies (gateway maintenance pages) become Transport errors.
     async fn request_kite(
         &self,
         method: Method,
@@ -234,8 +333,8 @@ impl ZerodhaExecutor {
             .await
     }
 
-    /// Instrumented HTTP dispatch attaching OpenTelemetry span, W3C `traceparent`,
-    /// and exporting Prometheus latency metrics.
+    /// Instrumented HTTP dispatch with single-flight auth refresh + one retry
+    /// on `BrokerError::Auth`.
     async fn request_kite_traced(
         &self,
         method: Method,
@@ -243,6 +342,60 @@ impl ZerodhaExecutor {
         body: KiteBody,
         trace_context: Option<&tantra_core::TraceContext>,
         ambiguous_on_io_err: Option<Uuid>,
+    ) -> Result<Value, BrokerError> {
+        let tokens = self
+            .token_provider
+            .current()
+            .await
+            .map_err(|e| BrokerError::Auth(format!("kite token provider failed: {e}")))?;
+        let first_token = tokens.access_token.expose_secret().to_string();
+
+        match self
+            .send_kite_once(
+                method.clone(),
+                path,
+                body.clone(),
+                trace_context,
+                ambiguous_on_io_err,
+                &first_token,
+            )
+            .await
+        {
+            Err(BrokerError::Auth(first_err)) => {
+                match self
+                    .token_provider
+                    .refresh_after_auth_failure(&first_token)
+                    .await
+                {
+                    Ok(refreshed) => {
+                        let next_token = refreshed.access_token.expose_secret().to_string();
+                        self.send_kite_once(
+                            method,
+                            path,
+                            body,
+                            trace_context,
+                            ambiguous_on_io_err,
+                            &next_token,
+                        )
+                        .await
+                    }
+                    Err(refresh_err) => Err(BrokerError::Auth(format!(
+                        "{first_err}; token refresh failed: {refresh_err}"
+                    ))),
+                }
+            }
+            other => other,
+        }
+    }
+
+    async fn send_kite_once(
+        &self,
+        method: Method,
+        path: &str,
+        body: KiteBody,
+        trace_context: Option<&tantra_core::TraceContext>,
+        ambiguous_on_io_err: Option<Uuid>,
+        access_token: &str,
     ) -> Result<Value, BrokerError> {
         let span = tracing::info_span!(
             "broker_http_request",
@@ -253,7 +406,7 @@ impl ZerodhaExecutor {
         );
         let _guard = span.enter();
 
-        let mut headers = self.auth_headers()?;
+        let mut headers = self.auth_headers_with_token(access_token)?;
         if let Some(tc) = trace_context
             && let Ok(val) = HeaderValue::from_str(&tc.to_traceparent())
         {
@@ -335,10 +488,6 @@ fn classify_send_error(e: reqwest::Error, ambiguous_on_io_err: Option<Uuid>) -> 
 }
 
 /// Map Kite Connect errors into the canonical [`BrokerError`] taxonomy.
-///
-/// Kite surfaces both an HTTP status and an `error_type` literal; both carry
-/// signal (429 with `TooManyRequests`, session expiry with `TokenException`,
-/// gateway outages with `NetworkException`).
 pub fn map_kite_error(status: u16, message: &str, error_type: &str) -> BrokerError {
     if status == 429
         || error_type.eq_ignore_ascii_case("TooManyRequests")
@@ -364,8 +513,6 @@ struct UserProfile {
     user_id: String,
 }
 
-/// Map the Kite margin product token to the canonical taxonomy, defaulting
-/// unmapped tokens (`BO` verkettet specials, carry products) to CNC delivery.
 fn kite_product_or_default(token: &str) -> Product {
     Product::from_zerodha(token).unwrap_or(Product::Delivery)
 }
@@ -395,7 +542,15 @@ impl BrokerExecutor for ZerodhaExecutor {
     }
 
     async fn place_order(&self, req: OrderRequest) -> Result<OrderAck, BrokerError> {
-        let form = Self::build_order_payload(&req, self.product)?;
+        let spec = self.spec_for(&req.instrument);
+        let validated = ValidatedOrder::validate(req, &spec)?;
+        self.place_validated_order(validated).await
+    }
+
+    async fn place_validated_order(&self, order: ValidatedOrder) -> Result<OrderAck, BrokerError> {
+        let form =
+            Self::build_validated_order_payload(&order, self.product, self.validity_ttl_minutes)?;
+        let req = order.into_inner();
         let value = self
             .request_kite_traced(
                 Method::POST,
@@ -413,7 +568,7 @@ impl BrokerExecutor for ZerodhaExecutor {
             status: OrderStatus::New,
             timestamp: Utc::now(),
             correlation_id: req.correlation_id,
-            client_id: req.client_id.clone(),
+            client_id: req.client_id,
             trace_context: req.trace_context,
         })
     }
@@ -424,7 +579,6 @@ impl BrokerExecutor for ZerodhaExecutor {
         new_price: Option<Price>,
         new_quantity: Option<Quantity>,
     ) -> Result<OrderAck, BrokerError> {
-        // Kite v3 modifies carry only the changed legs; build the exact form.
         let mut form: HashMap<&'static str, String> = HashMap::new();
         if let Some(p) = new_price {
             form.insert("price", format_fixed_exact(p.value(), 2)?);
@@ -614,11 +768,6 @@ impl BrokerExecutor for ZerodhaExecutor {
         })
     }
 
-    /// Estimate basket margin via Kite `POST /margins/basket`.
-    ///
-    /// Uses the executor's default `product` (like `place_order`).
-    /// `consider_positions=true` lets Kite net existing positions, so the
-    /// final margin can exceed or undercut the initial margin.
     async fn estimate_basket_margin(
         &self,
         orders: &[OrderRequest],
@@ -674,7 +823,14 @@ impl IcebergOrderExecutor for ZerodhaExecutor {
         parent: OrderRequest,
         display_quantity: Quantity,
     ) -> Result<OrderAck, BrokerError> {
-        let form = Self::build_iceberg_payload(&parent, self.product, display_quantity)?;
+        let spec = self.spec_for(&parent.instrument);
+        let form = Self::build_iceberg_payload_with_spec(
+            &parent,
+            self.product,
+            display_quantity,
+            &spec,
+            self.validity_ttl_minutes,
+        )?;
         let value = self
             .request_kite_traced(
                 Method::POST,
@@ -699,6 +855,7 @@ impl IcebergOrderExecutor for ZerodhaExecutor {
 }
 
 /// Request body variants for Kite HTTP calls.
+#[derive(Clone)]
 enum KiteBody {
     Empty,
     Form(HashMap<&'static str, String>),
@@ -714,7 +871,19 @@ impl ZerodhaExecutor {
         product: Product,
         display_quantity: Quantity,
     ) -> Result<HashMap<&'static str, String>, BrokerError> {
-        let mut form = Self::build_order_payload(req, product)?;
+        let spec = InstrumentSpec::default_for(&req.instrument);
+        Self::build_iceberg_payload_with_spec(req, product, display_quantity, &spec, None)
+    }
+
+    pub fn build_iceberg_payload_with_spec(
+        req: &OrderRequest,
+        product: Product,
+        display_quantity: Quantity,
+        spec: &InstrumentSpec,
+        validity_ttl_minutes: Option<u32>,
+    ) -> Result<HashMap<&'static str, String>, BrokerError> {
+        let mut form =
+            Self::build_order_payload_with_spec(req, product, spec, validity_ttl_minutes)?;
         let legs = tantra_exec_core::validate_native_legs(req.quantity, display_quantity)?;
         form.insert("iceberg_legs", legs.to_string());
         form.insert(
