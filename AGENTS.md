@@ -1,40 +1,15 @@
-# `tantra-exec` Agent Guidelines & Architecture Invariants
+# tantra-exec
 
-**Subsystem**: Hand (Order Routing & Execution)
-**Language**: Rust
-**Primary Responsibility**: Exchange execution routing, rate limiting, freeze slicing, TOTP headless auth, and a hash-chained fsynced audit journal (JSONL segment WAL).
+**L2 Hand (Rust).** Rate limiter, freeze slicer, SOR/`ResilientRouter`, TOTP auth, hash-chained audit WAL.
 
----
+## Invariants
+* Gateways implement `BrokerExecutor`; slicers implement `OrderSlicer`.
+* Per-broker token-bucket limits; freeze slicing (e.g. 5000 NIFTY -> 1800+1800+1400).
+* Audit journal: fsynced JSONL segment WAL with SHA-256 chain, async (no sync I/O on Tokio workers).
+* Headless TOTP session renewal; secrets redacted and zeroized.
 
-## 1. Role & Architectural Hints
-* `tantra-exec` handles live execution and broker interaction:
-  1. **Token-Bucket Rate Limiter**: Per-broker API rate limiting (e.g. Zerodha 10 req/s, Upstox 20 req/s) with queueing and prioritization.
-  2. **Freeze Slicer**: Automatically slices large orders exceeding exchange quantity freeze limits (e.g., slicing 5,000 NIFTY into 1,800 + 1,800 + 1,400).
-  3. **Smart Order Router (SOR)**: Routes orders to best execution venues (NSE vs. BSE).
-  4. **Hash-Chained Audit Journal**: Fsynced JSONL segment WAL (SHA-256 tamper-evident chain) recording every outbound request, inbound ack, and exchange fill for regulatory compliance.
-  5. **Headless TOTP Auth**: Automated daily broker session renewal.
-* **Idea Inheritance**:
-  - **StockSharp**: Algorithmic order slicers (TWAP, VWAP, Iceberg) and multi-broker routing.
-  - **NautilusTrader**: Low-latency execution gateway and audit trails.
-
----
-
-## 2. Coding Guidelines (DDD & TDD)
-* **Interface-First**: Broker gateways implement `BrokerExecutor` trait; slicers implement `OrderSlicer` trait.
-* **Zero Floats Policy**: Strict decimal arithmetic via `rust_decimal::Decimal`.
-* **TDD & Parallel Test Directory Rule (MANDATORY)**:
-  - All tests must live in `tests/` parallel to `src/`, or in a `src/tests/` module directory.
-  - **STRICTLY FORBIDDEN**: In-file `#[test]` inside production `src/` files.
-
----
-
-## 3. Development & CI Workflow
-* **Linting & Formatting**:
-  ```bash
-  cargo fmt --check
-  cargo clippy --all-targets -- -D warnings
-  ```
-* **Testing**:
-  ```bash
-  cargo test --all
-  ```
+## Required skills & rules
+* Skills: `simplify` and `code-review` (reviewing subagent, after non-trivial implementation).
+* Rules (`.agents/rules/`, read when touching matching files): build-discipline (`--profile prod`, `make prod` before finishing), testing-and-verification (tests only in `tests/`), architecture-and-coupling, interface-first-and-modularity, coding-and-ddd, scalability-and-concurrency, security-and-secrets.
+* Always `gap-tracking` / `handoff-hygiene` when touching `docs/{gaps,plans}` or `HANDOFF.md`; `subagent-discipline` when delegating.
+* Verify: `make -C tantra-exec check`, `make -C tantra-exec test`, `make -C tantra-exec prod`.
