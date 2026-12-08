@@ -10,7 +10,20 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::hash_chain::{ChainLink, chain_hash};
+use crate::hash_chain::{
+    CHAIN_VERSION_V1, CHAIN_VERSION_V2, ChainEntry, ChainLink, chain_hash, chain_hash_v2,
+};
+
+fn default_chain_version() -> u8 {
+    CHAIN_VERSION_V1
+}
+
+fn encode_opt_str(value: Option<&str>) -> String {
+    match value {
+        Some(inner) => format!("1:{inner}"),
+        None => "0:".to_owned(),
+    }
+}
 
 /// System identity of the capture host (plan §3.6 field 6).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +154,9 @@ pub struct AuditSpec {
 /// One sealed journal entry: mandatory SEBI fields + chain bookkeeping.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditRecord {
+    /// Hash-chain schema version (`1` for legacy segments, `2` for full-record binding).
+    #[serde(default = "default_chain_version")]
+    pub chain_version: u8,
     /// Monotonic 1-based journal sequence (chain position).
     pub seq: u64,
     /// Microsecond UTC capture timestamp (field 1).
@@ -167,10 +183,49 @@ pub struct AuditRecord {
 }
 
 impl AuditRecord {
-    /// Seal the record: bind lineage into `prev_hash` and compute this
-    /// entry's digest over the canonical chain inputs.
+    /// Canonical ordered field strings covered by [`CHAIN_VERSION_V2`].
+    #[must_use]
+    pub fn canonical_fields_v2(&self) -> Vec<String> {
+        let port_text = self.system.port().map(|p| p.to_string());
+        vec![
+            self.seq.to_string(),
+            self.captured_at_text(),
+            self.client_order_id_text(),
+            encode_opt_str(self.exchange_order_id.as_deref()),
+            self.algo_id.clone(),
+            self.client_account_id.clone(),
+            self.client_pan.clone(),
+            self.side.clone(),
+            self.product.clone(),
+            self.order_type.clone(),
+            self.quantity.clone(),
+            self.price.clone(),
+            self.event.as_label().to_owned(),
+            encode_opt_str(self.system.public_ip()),
+            encode_opt_str(self.system.local_ip()),
+            encode_opt_str(self.system.mac_address()),
+            encode_opt_str(port_text.as_deref()),
+            encode_opt_str(self.system.hostname()),
+            self.raw_payload.clone(),
+        ]
+    }
+
+    /// Seal the record with the full-field v2 hash chain (`chain_version = 2`).
     #[must_use]
     pub fn finalize(mut self, prev_hash: String) -> Self {
+        self.chain_version = CHAIN_VERSION_V2;
+        self.prev_hash = prev_hash;
+        let fields = self.canonical_fields_v2();
+        let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+        self.hash = chain_hash_v2(&self.prev_hash, &refs);
+        self
+    }
+
+    /// Seal the record using the legacy v1 hash formula (`chain_version = 1`),
+    /// useful when replaying or testing pre-v2 migration fixtures.
+    #[must_use]
+    pub fn finalize_v1(mut self, prev_hash: String) -> Self {
+        self.chain_version = CHAIN_VERSION_V1;
         self.prev_hash = prev_hash;
         self.hash = chain_hash(
             &self.prev_hash,
@@ -193,7 +248,7 @@ impl AuditRecord {
         self.client_order_id.to_string()
     }
 
-    /// The pure verification view of this record.
+    /// The pure v1 verification view of this record.
     #[must_use]
     pub fn chain_link(&self) -> ChainLink {
         ChainLink {
@@ -202,6 +257,25 @@ impl AuditRecord {
             client_order_id: self.client_order_id_text(),
             payload: self.raw_payload.clone(),
             hash: self.hash.clone(),
+        }
+    }
+
+    /// The version-aware verification view of this record (`v1` or `v2`).
+    #[must_use]
+    pub fn chain_entry(&self) -> ChainEntry {
+        ChainEntry {
+            version: self.chain_version,
+            seq: self.seq,
+            prev_hash: self.prev_hash.clone(),
+            hash: self.hash.clone(),
+            v1_timestamp: self.captured_at_text(),
+            v1_client_order_id: self.client_order_id_text(),
+            v1_payload: self.raw_payload.clone(),
+            v2_fields: if self.chain_version >= CHAIN_VERSION_V2 {
+                self.canonical_fields_v2()
+            } else {
+                Vec::new()
+            },
         }
     }
 }

@@ -5,13 +5,15 @@ use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use uuid::Uuid;
 
 use tantra_exec_audit::{
-    ANNEXURE_COLUMNS, AuditEvent, AuditRecord, SystemMeta, escape_field, genesis, to_annexure_csv,
+    ANNEXURE_COLUMNS, AuditEvent, AuditRecord, CHAIN_VERSION_V2, SystemMeta, escape_field, genesis,
+    to_annexure_csv,
 };
 
 fn sealed_record(seq: u64, payload: &str) -> AuditRecord {
     let captured_at: DateTime<Utc> = Utc.with_ymd_and_hms(2026, 1, 2, 10, 30, 0).unwrap()
         + ChronoDuration::microseconds(seq as i64);
     AuditRecord {
+        chain_version: CHAIN_VERSION_V2,
         seq,
         captured_at,
         client_order_id: Uuid::from_u128(seq.into()),
