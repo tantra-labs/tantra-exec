@@ -1,20 +1,68 @@
 //! M3 TWAP tests: schedule determinism, Gaussian jitter bounds, freeze lift,
-//! and the runtime runner incl. limit-chase re-pricing.
+//! virtual clock pacing, crash-resume idempotency, and limit-chase re-pricing (gap 0006, 0017).
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::Utc;
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
-use tantra_core::Price;
+use tantra_core::{Clock, Exchange, InstrumentId, OrderStatus, Price, Quantity};
+use tantra_exec_core::BrokerError;
 use tantra_exec_router::slicer::{
-    FreezeLimitCatalog, TwapChase, TwapConfig, TwapPlan, builtin_index_freezes, run_twap,
+    FileParentOrderStore, FreezeLimitCatalog, InMemoryParentOrderStore, ParentLegStatus,
+    ParentOrderStore, SlicerClock, TwapChase, TwapConfig, TwapPlan, builtin_index_freezes,
+    run_twap, run_twap_with,
 };
+use tantra_risk::{OtrConfig, RiskEngine, RiskLimits, SharedRiskEngine};
 
 #[path = "slicer_common/mod.rs"]
 mod common;
 use common::{
     ScriptedBroker, ScriptedStream, ack_event, cancelled_event, fill_event, parent_request,
 };
+
+#[derive(Debug, Clone)]
+struct FakeSlicerClock {
+    now: Arc<Mutex<DateTime<Utc>>>,
+    sleeps: Arc<Mutex<Vec<Duration>>>,
+    /// When true, `sleep()` completes immediately (advances virtual clock);
+    /// when false, `sleep()` stays pending forever so quiet-window race paths yield to stream events.
+    advance_on_sleep: bool,
+}
+
+impl FakeSlicerClock {
+    fn new(start: DateTime<Utc>) -> Self {
+        Self {
+            now: Arc::new(Mutex::new(start)),
+            sleeps: Arc::new(Mutex::new(Vec::new())),
+            advance_on_sleep: true,
+        }
+    }
+
+    fn sleeps(&self) -> Vec<Duration> {
+        self.sleeps.lock().unwrap().clone()
+    }
+}
+
+impl Clock for FakeSlicerClock {
+    fn now(&self) -> DateTime<Utc> {
+        *self.now.lock().unwrap()
+    }
+}
+
+#[async_trait]
+impl SlicerClock for FakeSlicerClock {
+    async fn sleep(&self, duration: Duration) {
+        self.sleeps.lock().unwrap().push(duration);
+        if self.advance_on_sleep {
+            let delta = chrono::Duration::from_std(duration).expect("bounded test duration");
+            *self.now.lock().unwrap() += delta;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+}
 
 fn indexed_catalog() -> FreezeLimitCatalog {
     let mut catalog = FreezeLimitCatalog::new();
@@ -42,8 +90,7 @@ fn equal_split_matches_slices_and_freeze_lifts_leg_count() {
     // requested 3 slices.
     let lifted = config(3, Duration::from_secs(30), Duration::from_millis(10));
     let mut parent = parent_request(9000);
-    parent.instrument =
-        tantra_core::InstrumentId::try_new(parent.instrument.exchange(), "BANKNIFTY").unwrap();
+    parent.instrument = InstrumentId::try_new(parent.instrument.exchange(), "BANKNIFTY").unwrap();
     let plan = TwapPlan::build(&parent, &lifted, &catalog, start, 7).unwrap();
     assert_eq!(plan.legs.len(), 10, "freeze 900 forces ⌈9000/900⌉ legs");
     for leg in &plan.legs {
@@ -86,6 +133,38 @@ fn equal_split_matches_slices_and_freeze_lifts_leg_count() {
 }
 
 #[test]
+fn twap_plan_reads_freeze_limits_from_shared_risk_engine() {
+    let start = DateTime::from_timestamp(1_735_000_000, 0).unwrap();
+    let mut limits = RiskLimits::default();
+    limits.freeze_limits.insert(
+        InstrumentId::try_new(Exchange::Nse, "NIFTY").unwrap(),
+        Quantity::from_u64(1800),
+    );
+    let engine = SharedRiskEngine::new(RiskEngine::new(limits, OtrConfig::default()));
+
+    let mut parent = parent_request(3601);
+    parent.instrument = InstrumentId::try_new(Exchange::Nse, "NIFTY").unwrap();
+    let plan = TwapPlan::build(
+        &parent,
+        &config(1, Duration::from_secs(60), Duration::ZERO),
+        &engine,
+        start,
+        99,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.legs.len(),
+        3,
+        "SharedRiskEngine freeze 1800 lifts 1 slice to 3"
+    );
+    assert!(
+        plan.legs
+            .iter()
+            .all(|leg| leg.quantity.value() <= Decimal::from(1800))
+    );
+}
+
+#[test]
 fn schedule_is_deterministic_with_bounded_gaussian_jitter() {
     let catalog = indexed_catalog();
     let start = Utc::now();
@@ -122,6 +201,206 @@ fn schedule_is_deterministic_with_bounded_gaussian_jitter() {
         plan_a.legs, plan_c.legs,
         "different seeds → different timing"
     );
+}
+
+#[tokio::test]
+async fn fake_clock_executes_multi_minute_horizon_in_zero_wall_time() {
+    let catalog = indexed_catalog();
+    let start = DateTime::from_timestamp(1_735_000_000, 0).unwrap();
+    let clock = FakeSlicerClock::new(start);
+    let store = InMemoryParentOrderStore::new();
+
+    // 5-minute TWAP across 5 slices (0s, 60s, 120s, 180s, 240s).
+    let parent = parent_request(1000);
+    let plan = TwapPlan::build(
+        &parent,
+        &config(5, Duration::from_secs(300), Duration::ZERO),
+        &catalog,
+        start,
+        11,
+    )
+    .unwrap();
+
+    let broker = ScriptedBroker::new(vec![
+        "L1".into(),
+        "L2".into(),
+        "L3".into(),
+        "L4".into(),
+        "L5".into(),
+    ]);
+    let stream = ScriptedStream::new(vec![
+        ack_event("L1"),
+        fill_event("L1", 200),
+        ack_event("L2"),
+        fill_event("L2", 200),
+        ack_event("L3"),
+        fill_event("L3", 200),
+        ack_event("L4"),
+        fill_event("L4", 200),
+        ack_event("L5"),
+        fill_event("L5", 200),
+    ]);
+    let mut stream: Box<dyn tantra_exec_core::ExecutionStream> = Box::new(stream);
+
+    let wall_before = std::time::Instant::now();
+    let outcome = run_twap_with(
+        &broker,
+        stream.as_mut(),
+        &parent,
+        &plan,
+        None,
+        &clock,
+        &store,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        wall_before.elapsed() < Duration::from_secs(1),
+        "virtual clock must not sleep real wall time"
+    );
+    assert_eq!(outcome.filled.value().to_string(), "1000");
+    assert_eq!(outcome.placed_legs, ["L1", "L2", "L3", "L4", "L5"]);
+    assert_eq!(
+        clock.sleeps(),
+        vec![
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        ]
+    );
+    let persisted = store.load(plan.parent_client_order_id).unwrap().unwrap();
+    assert!(
+        persisted
+            .legs
+            .iter()
+            .all(|l| l.status == ParentLegStatus::Filled)
+    );
+}
+
+#[tokio::test]
+async fn crash_resume_reconciles_unknown_outcome_without_duplicate_submission() {
+    let catalog = indexed_catalog();
+    let start = DateTime::from_timestamp(1_735_000_000, 0).unwrap();
+    let dir = std::env::temp_dir().join(format!("tantra-twap-recovery-{}", uuid::Uuid::new_v4()));
+    let store = FileParentOrderStore::open(&dir).unwrap();
+
+    // 900 across 3 slices: leg 0 fills before process crashes mid-stream; leg 1 gets OutcomeUnknown
+    // after acceptance on broker; resume reconciles leg 1 via find_by_client_order_id and finishes leg 2.
+    let parent = parent_request(900);
+    let plan = TwapPlan::build(
+        &parent,
+        &config(3, Duration::from_secs(30), Duration::ZERO),
+        &catalog,
+        start,
+        7,
+    )
+    .unwrap();
+
+    // Script run 1: leg 0 fills; stream terminates unexpectedly before leg 1 event arrives.
+    let broker = ScriptedBroker::new(vec!["L1".into(), "L2".into(), "L3".into()]);
+    let clock = FakeSlicerClock::new(start);
+    let mut stream_run1: Box<dyn tantra_exec_core::ExecutionStream> =
+        Box::new(ScriptedStream::new(vec![
+            ack_event("L1"),
+            fill_event("L1", 300),
+            ack_event("L2"),
+        ]));
+
+    let err = run_twap_with(
+        &broker,
+        stream_run1.as_mut(),
+        &parent,
+        &plan,
+        None,
+        &clock,
+        &store,
+    )
+    .await
+    .expect_err("crash simulated by drained stream while leg 2 open");
+    assert!(matches!(err, BrokerError::Transport(_)));
+    assert_eq!(
+        broker.placed().len(),
+        2,
+        "only L1 and L2 submitted before crash"
+    );
+
+    // During downtime, broker fills L2 partially (150), then completes remaining 150 + L3 on reconnect.
+    broker.update_snapshot("L2", 150, OrderStatus::PartiallyFilled);
+    let mut stream_run2: Box<dyn tantra_exec_core::ExecutionStream> =
+        Box::new(ScriptedStream::new(vec![
+            fill_event("L2", 150),
+            ack_event("L3"),
+            fill_event("L3", 300),
+        ]));
+
+    let outcome = run_twap_with(
+        &broker,
+        stream_run2.as_mut(),
+        &parent,
+        &plan,
+        None,
+        &clock,
+        &store,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outcome.filled.value().to_string(), "900");
+    assert_eq!(outcome.placed_legs, ["L1", "L2", "L3"]);
+    // Must NEVER resubmit L1 or L2 after recovery — only L3 placed on resume.
+    assert_eq!(broker.placed().len(), 3);
+    assert_eq!(
+        broker.placed()[1].client_order_id.as_uuid(),
+        plan.leg_client_order_id(1, 0),
+        "deterministic child client_order_id enables exact find_by_client_order_id lookup"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn outcome_unknown_after_venue_accept_reconciles_without_resubmit() {
+    let catalog = indexed_catalog();
+    let start = DateTime::from_timestamp(1_735_000_000, 0).unwrap();
+    let clock = FakeSlicerClock::new(start);
+    let store = InMemoryParentOrderStore::new();
+
+    let parent = parent_request(400);
+    let plan = TwapPlan::build(
+        &parent,
+        &config(2, Duration::from_secs(20), Duration::ZERO),
+        &catalog,
+        start,
+        3,
+    )
+    .unwrap();
+
+    // Leg 0 accepts on venue then drops HTTP response -> OutcomeUnknown.
+    let broker = ScriptedBroker::new(vec!["L1".into(), "L2".into()]).outcome_unknown_accepted_at(0);
+    let mut stream: Box<dyn tantra_exec_core::ExecutionStream> =
+        Box::new(ScriptedStream::new(vec![
+            fill_event("L1", 200),
+            ack_event("L2"),
+            fill_event("L2", 200),
+        ]));
+
+    let outcome = run_twap_with(
+        &broker,
+        stream.as_mut(),
+        &parent,
+        &plan,
+        None,
+        &clock,
+        &store,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outcome.filled.value().to_string(), "400");
+    assert_eq!(outcome.placed_legs, ["L1", "L2"]);
+    assert_eq!(broker.placed().len(), 2, "must not double-send leg 0");
 }
 
 #[tokio::test]

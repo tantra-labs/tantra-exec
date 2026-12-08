@@ -301,7 +301,9 @@ fn broker_rate_catalog_matches_plan_limits() {
     assert_eq!(Catalog::upstox().refill_rate_per_sec, Decimal::from(25));
     assert_eq!(Catalog::angelone().refill_rate_per_sec, Decimal::from(10));
     assert_eq!(
-        BrokerRateCatalog::for_broker("upstox").refill_rate_per_sec,
+        BrokerRateCatalog::for_broker("upstox")
+            .unwrap()
+            .refill_rate_per_sec,
         Decimal::from(25)
     );
 }

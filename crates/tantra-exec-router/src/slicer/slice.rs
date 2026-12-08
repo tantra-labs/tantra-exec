@@ -4,23 +4,44 @@
 //! `N = ⌈Q / Q.freeze⌉` greedy children of size `min(remaining, freeze)`, the
 //! documented split. Children inherit every parent leg (instrument, side,
 //! type, prices, TIF, SEBI algo id) and stay synchronized through the SEBI
-//! audit trail: each child carries a fresh client UUID in
-//! `client_order_id` and the parent's UUID in `correlation_id`, so all legs
-//! of one parent group into a single audit chain. Child tags are the parent's
-//! tag untouched (Kite tag caps at 20 chars; correlation is the grouping key).
+//! audit trail: each child carries a deterministic client UUID in
+//! `client_order_id` (`parent#slice#leg`) and the parent's UUID in
+//! `correlation_id`, so all legs of one parent group into a single audit chain.
 //!
-//! The split is deterministic and exact: integer arithmetic over `u64`, no
-//! floats, no rounding. When the parent fits under the limit it passes
-//! through as a single child.
+//! Freeze limits are read dynamically from any [`FreezeLimitSource`] (in
+//! production, [`tantra_risk::SharedRiskEngine`]) so slicer splits never drift
+//! from the risk gate (gap 0017).
 
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use tantra_core::{OrderRequest, Quantity};
 use tantra_exec_core::{BrokerError, BrokerExecutor, quantity_to_u32_exact};
+use tantra_risk::SharedRiskEngine;
 
-use super::freeze::FreezeLimitCatalog;
+use super::freeze::FreezeLimitSource;
+
+/// Derive a deterministic RFC-4122 child `client_order_id` from
+/// `(parent_id, algo_tag, leg_index, step)` so broker-side
+/// `find_by_client_order_id` deduplicates crash/timeout retries without
+/// duplicate order submission (gap 0006).
+#[must_use]
+pub fn deterministic_leg_client_id(
+    parent_id: Uuid,
+    algo_tag: &str,
+    leg_index: u32,
+    step: u32,
+) -> Uuid {
+    let input = format!("tantra:slicer:v1:{parent_id}:{algo_tag}:{leg_index}:{step}");
+    let digest = Sha256::digest(input.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
 
 /// One planned child order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +50,7 @@ pub struct SliceLeg {
     pub index: u32,
     /// Child quantity (never above the applicable freeze limit).
     pub quantity: Quantity,
-    /// Child client order ID (fresh UUID, distinct per leg).
+    /// Deterministic child client order ID, distinct per leg.
     pub client_order_id: Uuid,
 }
 
@@ -79,21 +100,35 @@ impl SlicePlan {
     }
 }
 
-/// Freeze-limit aware slicer over a [`FreezeLimitCatalog`].
-#[derive(Debug, Clone)]
+/// Freeze-limit aware slicer reading dynamically from a [`FreezeLimitSource`].
+#[derive(Clone)]
 pub struct FreezeLimitSlicer {
-    catalog: Arc<FreezeLimitCatalog>,
+    source: Arc<dyn FreezeLimitSource>,
+}
+
+impl std::fmt::Debug for FreezeLimitSlicer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FreezeLimitSlicer")
+            .field("source", &"Arc<dyn FreezeLimitSource>")
+            .finish()
+    }
 }
 
 impl FreezeLimitSlicer {
-    /// Slicer over a catalog (builtin index constants may be preloaded).
-    pub fn new(catalog: Arc<FreezeLimitCatalog>) -> Self {
-        Self { catalog }
+    /// Slicer backed by any [`FreezeLimitSource`].
+    pub fn new(source: Arc<dyn FreezeLimitSource>) -> Self {
+        Self { source }
     }
 
-    /// Loaded catalog reference.
-    pub fn catalog(&self) -> &Arc<FreezeLimitCatalog> {
-        &self.catalog
+    /// Slicer wired directly to the shared risk engine's `freeze_limits`
+    /// so slicing always matches the pre-trade risk gate (gap 0017).
+    pub fn from_risk_engine(engine: SharedRiskEngine) -> Self {
+        Self::new(Arc::new(engine))
+    }
+
+    /// Underlying freeze-limit source handle.
+    pub fn freeze_source(&self) -> &Arc<dyn FreezeLimitSource> {
+        &self.source
     }
 
     /// Plan the freeze-limit split of one parent order.
@@ -102,7 +137,7 @@ impl FreezeLimitSlicer {
     /// - [`BrokerError::InvalidRequest`] for non-positive or fractional
     ///   parent quantities (exactness mandate).
     pub fn plan(&self, parent: &OrderRequest) -> Result<SlicePlan, BrokerError> {
-        let freeze = self.catalog.slicing_limit(&parent.instrument);
+        let freeze = self.source.freeze_limit(&parent.instrument);
         plan_against_limit(parent, freeze.map(|f| f.freeze_quantity))
     }
 }
@@ -124,6 +159,7 @@ pub fn plan_against_limit(
             "slice plan exceeds leg capacity".into(),
         ));
     }
+    let parent_id = parent.client_order_id.as_uuid();
     let mut legs = Vec::with_capacity(leg_count as usize);
     let mut remaining = quantity;
     let mut index = 0u32;
@@ -132,13 +168,13 @@ pub fn plan_against_limit(
         legs.push(SliceLeg {
             index,
             quantity: Quantity::from_u64(chunk),
-            client_order_id: Uuid::new_v4(),
+            client_order_id: deterministic_leg_client_id(parent_id, "slice", index, 0),
         });
         remaining -= chunk;
         index += 1;
     }
     Ok(SlicePlan {
-        parent_client_order_id: parent.client_order_id.as_uuid(),
+        parent_client_order_id: parent_id,
         freeze_quantity: freeze,
         legs,
     })

@@ -27,14 +27,15 @@
 //!
 //! Modifications and cancellations are stateful: they always target the
 //! account that owns the child order (failover only applies to new orders).
-//! The ownership ledger maps every broker order ID back to its account for
-//! [`ResilientRouter::record_fill_for_order`],
-//! [`ResilientRouter::route_modify`], and [`ResilientRouter::route_cancel`].
-//! The ledger is bounded to live orders: feed every stream event to
-//! [`ResilientRouter::observe_event`] and terminal orders are evicted. After a
-//! restart or broker reconnect, [`ResilientRouter::rehydrate`] rebuilds it from
-//! each account's order book (open orders only), and an optional
-//! [`OrderCorrelationStore`] keeps broker order id → client order id durable.
+//! The ownership ledger maps every broker order ID back to its account and
+//! parent correlation ID for [`ResilientRouter::record_fill_for_order`],
+//! [`ResilientRouter::route_modify`], [`ResilientRouter::route_cancel`], and
+//! [`ResilientRouter::live_quantity_for_parent`]. The ledger is bounded to
+//! live orders: feed every stream event to [`ResilientRouter::observe_event`]
+//! and terminal orders are evicted. After a restart or broker reconnect,
+//! [`ResilientRouter::rehydrate`] rebuilds it from each account's order book
+//! (open orders only), and an optional [`OrderCorrelationStore`] keeps broker
+//! order id → client order id durable.
 //!
 //! Pre-trade SEBI risk gating stays upstream of this layer: wrap registry
 //! executors in [`tantra_exec_core::RiskGatedExecutor`], or use the legacy
@@ -46,6 +47,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
+use uuid::Uuid;
 
 use tantra_core::{OrderAck, OrderRequest, Price, Quantity};
 use tantra_exec_core::{
@@ -132,11 +134,33 @@ pub struct RoutedAck {
     pub ack: OrderAck,
 }
 
-/// Ownership record: owning account plus fill progress so fully filled
-/// orders can be released without waiting for a terminal event.
+/// Live child order snapshot linked to a parent `correlation_id` across accounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentChildOrder {
+    /// Owning broker account label.
+    pub account: String,
+    /// Broker order ID.
+    pub order_id: String,
+    /// Child client order ID, if known.
+    pub client_order_id: Option<Uuid>,
+    /// Parent correlation ID.
+    pub correlation_id: Option<Uuid>,
+    /// Target child quantity.
+    pub target: Decimal,
+    /// Filled child quantity.
+    pub filled: Decimal,
+    /// Remaining live quantity (`(target - filled).max(0)`).
+    pub remaining: Decimal,
+}
+
+/// Ownership record: owning account plus fill progress and parent linkage
+/// so live exposure per parent can be queried across accounts and fully filled
+/// orders are released without waiting for a terminal event.
 #[derive(Debug, Clone)]
 struct Owned {
     account: String,
+    client_order_id: Option<Uuid>,
+    correlation_id: Option<Uuid>,
     target: Decimal,
     filled: Decimal,
 }
@@ -192,7 +216,8 @@ impl ResilientRouter {
         &self,
         account: &str,
         order_id: &str,
-        client_order_id: Option<uuid::Uuid>,
+        client_order_id: Option<Uuid>,
+        correlation_id: Option<Uuid>,
         target: Decimal,
         filled: Decimal,
     ) {
@@ -203,6 +228,8 @@ impl ResilientRouter {
                 order_id.to_string(),
                 Owned {
                     account: account.to_string(),
+                    client_order_id,
+                    correlation_id,
                     target,
                     filled,
                 },
@@ -240,6 +267,48 @@ impl ResilientRouter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len()
+    }
+
+    /// Aggregate remaining live quantity across all accounts for `parent_id`
+    /// (matching children whose `correlation_id == Some(parent_id)` or
+    /// standalone orders whose `client_order_id == Some(parent_id)`).
+    pub fn live_quantity_for_parent(&self, parent_id: Uuid) -> Decimal {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|owned| {
+                owned.correlation_id == Some(parent_id)
+                    || (owned.correlation_id.is_none() && owned.client_order_id == Some(parent_id))
+            })
+            .map(|owned| (owned.target - owned.filled).max(Decimal::ZERO))
+            .sum()
+    }
+
+    /// Detailed snapshot of live child orders correlated with `parent_id`
+    /// across all accounts.
+    pub fn live_orders_for_parent(&self, parent_id: Uuid) -> Vec<ParentChildOrder> {
+        let mut out: Vec<ParentChildOrder> = self
+            .ownership
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, owned)| {
+                owned.correlation_id == Some(parent_id)
+                    || (owned.correlation_id.is_none() && owned.client_order_id == Some(parent_id))
+            })
+            .map(|(order_id, owned)| ParentChildOrder {
+                account: owned.account.clone(),
+                order_id: order_id.clone(),
+                client_order_id: owned.client_order_id,
+                correlation_id: owned.correlation_id,
+                target: owned.target,
+                filled: owned.filled,
+                remaining: (owned.target - owned.filled).max(Decimal::ZERO),
+            })
+            .collect();
+        out.sort_by(|a, b| a.account.cmp(&b.account).then(a.order_id.cmp(&b.order_id)));
+        out
     }
 
     /// Feed one broker stream event: terminal orders are released so the
@@ -314,10 +383,17 @@ impl ResilientRouter {
                                     .and_then(DecodedOrderTag::decode)
                                     .and_then(|decoded| decoded.exact_uuid())
                             });
+                            let existing_corr = self
+                                .ownership
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&snapshot.order_id)
+                                .and_then(|o| o.correlation_id);
                             self.own(
                                 &registration.name,
                                 &snapshot.order_id,
                                 client_id,
+                                existing_corr,
                                 snapshot.quantity.value(),
                                 snapshot.filled_quantity.value(),
                             );
@@ -480,8 +556,9 @@ impl ResilientRouter {
         Ok(eligible)
     }
 
-    /// Route a new parent order: rank, place, and transparently fail over on
-    /// transport-level faults within the configured hop budget.
+    /// Route a new parent/child order: rank, place, record parent linkage,
+    /// and transparently fail over on transport-level faults within the
+    /// configured hop budget.
     pub async fn route_order(
         &self,
         req: OrderRequest,
@@ -502,6 +579,7 @@ impl ResilientRouter {
                         &registration.name,
                         &ack.order_id,
                         Some(ack.client_order_id.as_uuid()),
+                        req.correlation_id.or(ack.correlation_id),
                         req.quantity.value(),
                         Decimal::ZERO,
                     );
@@ -529,6 +607,7 @@ impl ResilientRouter {
                             &registration.name,
                             &snapshot.order_id,
                             Some(client_order_id),
+                            req.correlation_id,
                             req.quantity.value(),
                             snapshot.filled_quantity.value(),
                         );

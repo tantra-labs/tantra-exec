@@ -9,20 +9,23 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use tantra_core::{
-    Exchange, FillReport, InstrumentId, Money, OrderRequest, OrderSide, OrderType, Price,
+    Exchange, FillReport, InstrumentId, Money, OrderRequest, OrderSide, OrderStatus, OrderType,
+    Price,
 };
 use tantra_exec_core::{
-    BrokerError, BrokerExecutionEvent, BrokerExecutor, ExecutionStream, Quantity,
+    BrokerError, BrokerExecutionEvent, BrokerExecutor, ExecutionStream, OrderSnapshot, Quantity,
 };
 
 /// Broker executor replaying a script of order IDs and optional failure
-/// points; records every placed child for assertions.
+/// points; records every placed child and order book snapshot for assertions.
 #[derive(Debug, Default)]
 pub struct ScriptedBroker {
     pub placed: Arc<Mutex<Vec<OrderRequest>>>,
     order_ids: Arc<Mutex<VecDeque<String>>>,
     pub cancelled: Arc<Mutex<Vec<String>>>,
     fail_at: Arc<Mutex<Option<usize>>>,
+    outcome_unknown_accepted_at: Arc<Mutex<Option<usize>>>,
+    pub book: Arc<Mutex<Vec<OrderSnapshot>>>,
 }
 
 impl ScriptedBroker {
@@ -32,6 +35,8 @@ impl ScriptedBroker {
             cancelled: Arc::new(Mutex::new(Vec::new())),
             order_ids: Arc::new(Mutex::new(VecDeque::from(order_ids))),
             fail_at: Arc::new(Mutex::new(None)),
+            outcome_unknown_accepted_at: Arc::new(Mutex::new(None)),
+            book: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -39,6 +44,22 @@ impl ScriptedBroker {
     pub fn fail_at(self, zero_based: usize) -> Self {
         *self.fail_at.lock().unwrap() = Some(zero_based);
         self
+    }
+
+    /// Accept the Nth placement into the broker book, then return `OutcomeUnknown`
+    /// (simulating an HTTP timeout/drop after venue acceptance).
+    pub fn outcome_unknown_accepted_at(self, zero_based: usize) -> Self {
+        *self.outcome_unknown_accepted_at.lock().unwrap() = Some(zero_based);
+        self
+    }
+
+    /// Update a recorded broker snapshot's fill quantity and status (used in recovery tests).
+    pub fn update_snapshot(&self, order_id: &str, filled: u64, status: OrderStatus) {
+        let mut book = self.book.lock().unwrap();
+        if let Some(snap) = book.iter_mut().find(|s| s.order_id == order_id) {
+            snap.filled_quantity = Quantity::from_u64(filled);
+            snap.status = status;
+        }
     }
 
     pub fn placed(&self) -> Vec<OrderRequest> {
@@ -70,6 +91,37 @@ impl BrokerExecutor for ScriptedBroker {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| format!("SCR-{index}"));
+        let snapshot = OrderSnapshot {
+            order_id: order_id.clone(),
+            client_order_id: Some(req.client_order_id.as_uuid()),
+            exchange_order_id: None,
+            tag: req.tag.clone(),
+            instrument: req.instrument.clone(),
+            side: req.side,
+            order_type: req.order_type,
+            quantity: req.quantity,
+            filled_quantity: Quantity::ZERO,
+            average_price: None,
+            price: req.order_type.limit_price(),
+            trigger_price: req.order_type.trigger_price(),
+            status: OrderStatus::New,
+            product: None,
+            timestamp: Utc::now(),
+        };
+
+        let mut unknown_at = self.outcome_unknown_accepted_at.lock().unwrap();
+        if *unknown_at == Some(index) {
+            *unknown_at = None;
+            self.book.lock().unwrap().push(snapshot);
+            placed.push(req.clone());
+            return Err(BrokerError::OutcomeUnknown {
+                client_order_id: req.client_order_id.as_uuid(),
+                message: "simulated post-send disconnect".into(),
+            });
+        }
+        drop(unknown_at);
+
+        self.book.lock().unwrap().push(snapshot);
         Ok(tantra_core::OrderAck {
             order_id,
             client_order_id: req.client_order_id,
@@ -85,14 +137,28 @@ impl BrokerExecutor for ScriptedBroker {
 
     async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {
         self.cancelled.lock().unwrap().push(order_id.to_string());
+        let mut book = self.book.lock().unwrap();
+        if let Some(snap) = book.iter_mut().find(|s| s.order_id == order_id) {
+            snap.status = OrderStatus::Cancelled;
+        }
         Ok(())
+    }
+
+    async fn fetch_order_book(&self) -> Result<Vec<OrderSnapshot>, BrokerError> {
+        Ok(self.book.lock().unwrap().clone())
     }
 
     async fn get_order_status(
         &self,
-        _order_id: &str,
+        order_id: &str,
     ) -> Result<tantra_core::OrderStatus, BrokerError> {
-        Ok(tantra_core::OrderStatus::New)
+        Ok(self
+            .book
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.order_id == order_id)
+            .map_or(tantra_core::OrderStatus::New, |s| s.status))
     }
 }
 
@@ -110,6 +176,11 @@ impl ScriptedStream {
             events: Arc::new(Mutex::new(VecDeque::from(events))),
             hang_when_drained: false,
         }
+    }
+
+    /// Replace or append remaining events cleanly (used across simulated crash restarts).
+    pub fn push_events(&self, events: Vec<BrokerExecutionEvent>) {
+        self.events.lock().unwrap().extend(events);
     }
 
     /// Drained stream waits forever instead of erroring — used to exercise

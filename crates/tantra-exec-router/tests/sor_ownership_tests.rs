@@ -1,10 +1,11 @@
-//! Bounded, restart-recoverable order ownership (gap 0005 part C).
+//! Bounded, restart-recoverable order ownership (gap 0005 part C & gap 0006 parent exposure).
 
 mod common;
 
 use std::sync::Arc;
 
 use chrono::Utc;
+use rust_decimal::Decimal;
 use uuid::Uuid;
 
 use tantra_core::{OrderStatus, Quantity};
@@ -12,7 +13,7 @@ use tantra_exec_core::{
     BrokerError, BrokerExecutionEvent, CorrelationKey, InMemoryOrderCorrelationStore,
     OrderCorrelationStore, OrderSnapshot, OrderTag, Product,
 };
-use tantra_exec_router::{BrokerCostModel, ResilientRouter, SorConfig};
+use tantra_exec_router::{BrokerCostModel, ResilientRouter, RoutePolicy, SorConfig};
 
 use common::{MockBroker, delivery_request};
 
@@ -176,4 +177,72 @@ async fn fully_filled_order_is_released_and_replays_do_not_double_count() {
     assert_eq!(router.tracked_orders(), 1);
     router.observe_event(&fill_event(&id, 100, 60));
     assert_eq!(router.tracked_orders(), 0);
+}
+
+#[tokio::test]
+async fn live_quantity_and_orders_track_parent_exposure_across_accounts() {
+    let parent_id = Uuid::from_u128(0xABCD_1234);
+    let acct_a2 = MockBroker::new("acct-a")
+        .push(common::Script::Ok)
+        .push(common::Script::Transport);
+    let acct_b2 = MockBroker::healthy("acct-b");
+    let multi = ResilientRouter::new(SorConfig {
+        policy: RoutePolicy::Pinned("acct-a".into()),
+        ..SorConfig::default()
+    });
+    multi.register("acct-a", Arc::new(acct_a2), cost()).unwrap();
+    multi.register("acct-b", acct_b2, cost()).unwrap();
+
+    let r1 = multi
+        .route_order(
+            delivery_request_with(parent_id, 101, 100),
+            Product::Delivery,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let r2 = multi
+        .route_order(
+            delivery_request_with(parent_id, 102, 50),
+            Product::Delivery,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.broker, "acct-a");
+    assert_eq!(r2.broker, "acct-b");
+
+    assert_eq!(
+        multi.live_quantity_for_parent(parent_id),
+        Decimal::from(150)
+    );
+    let snapshot = multi.live_orders_for_parent(parent_id);
+    assert_eq!(snapshot.len(), 2);
+    assert_eq!(snapshot[0].account, "acct-a");
+    assert_eq!(snapshot[0].remaining, Decimal::from(100));
+    assert_eq!(snapshot[1].account, "acct-b");
+    assert_eq!(snapshot[1].remaining, Decimal::from(50));
+
+    // Partial fill on r1 reduces remaining live exposure to 60 + 50 = 110.
+    multi.observe_event(&fill_event(&r1.ack.order_id, 40, 40));
+    assert_eq!(
+        multi.live_quantity_for_parent(parent_id),
+        Decimal::from(110)
+    );
+
+    // Full fill on r1 + cancel on r2 drops live exposure to 0.
+    multi.observe_event(&fill_event(&r1.ack.order_id, 100, 60));
+    multi.observe_event(&BrokerExecutionEvent::OrderCancelled {
+        order_id: r2.ack.order_id,
+        reason: None,
+    });
+    assert_eq!(multi.live_quantity_for_parent(parent_id), Decimal::ZERO);
+    assert!(multi.live_orders_for_parent(parent_id).is_empty());
+}
+
+fn delivery_request_with(parent_id: Uuid, child_u128: u128, qty: u64) -> tantra_core::OrderRequest {
+    let mut req = delivery_request(qty);
+    req.client_order_id = Uuid::from_u128(child_u128).into();
+    req.correlation_id = Some(parent_id);
+    req
 }

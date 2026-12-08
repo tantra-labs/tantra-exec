@@ -10,6 +10,7 @@
 //! - [`bracket`] — bracket-order (SL / multi-target / trailing-stop) contract & tracker
 //! - [`types`] — [`Product`], broker health, order snapshots, positions, margins
 //! - [`tag`] — shared idempotent wire correlation [`OrderTag`] codec & registry
+//! - [`order_norm`] — [`InstrumentSpec`], [`ValidatedOrder`], tick/lot & SEBI algo validation
 //! - [`executor`] — [`BrokerExecutor`] trait v2, [`RiskGatedExecutor`], mock adapter
 //! - [`stream`] — [`ExecutionStream`] push trait + channel transport
 //! - [`ratelimit`] — prioritized token bucket + [`RateLimitedBroker`] wrapper
@@ -23,6 +24,7 @@ pub mod decimal;
 pub mod error;
 pub mod executor;
 pub mod margin;
+pub mod order_norm;
 pub mod ratelimit;
 pub mod reconcile;
 pub mod sequencing;
@@ -46,9 +48,14 @@ pub use executor::{
     validate_native_legs,
 };
 pub use margin::BasketMarginEstimate;
+pub use order_norm::{
+    ALGO_ID_MAX_LEN, InstrumentSpec, TickRounding, ValidatedOrder, normalize_order, round_to_tick,
+    validate_algo_id, validate_lot, validate_order, validate_tick_aligned,
+};
 pub use ratelimit::{
-    BrokerRateCatalog, RateLimitedBroker, RateLimiterConfig, RequestPriority,
-    TokenBucketRateLimiter,
+    BrokerRateCatalog, DEFAULT_MAX_WAIT, InMemoryRateLimitStore, RateClass, RateClock,
+    RateLimitKey, RateLimitStore, RateLimitedBroker, RateLimiterConfig, RequestPriority,
+    TokenBucketRateLimiter, TokioRateClock,
 };
 pub use reconcile::{EventSource, ReconcilingStream, SourcedEvent};
 pub use sequencing::sequence_hedged_spread_legs;

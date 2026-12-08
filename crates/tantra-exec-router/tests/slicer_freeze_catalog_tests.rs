@@ -1,7 +1,8 @@
-//! M3 freeze-limit catalog contract tests (plan §3.4 item 2).
+//! M3 freeze-limit catalog & SharedRiskEngine single-source contract tests (plan §3.4 item 2, gap 0017).
 
-use tantra_core::{Exchange, InstrumentId};
-use tantra_exec_router::slicer::{FreezeLimitCatalog, builtin_index_freezes};
+use tantra_core::{Exchange, InstrumentId, OrderRequest, OrderSide, OrderType, Price, Quantity};
+use tantra_exec_router::slicer::{FreezeLimitCatalog, FreezeLimitSlicer, builtin_index_freezes};
+use tantra_risk::{OtrConfig, RiskEngine, RiskLimits, SharedRiskEngine};
 
 fn sbin() -> InstrumentId {
     InstrumentId::try_new(Exchange::Nse, "SBIN")
@@ -171,5 +172,57 @@ fn default_freeze_applies_when_no_record_matches() {
     assert!(
         bare.slicing_limit(&InstrumentId::try_new(Exchange::Nse, "SILVERMIC").unwrap())
             .is_none()
+    );
+}
+
+#[test]
+fn slicer_reads_and_follows_shared_risk_engine_freeze_limits_dynamically() {
+    // Gap 0017: SharedRiskEngine is the single source of truth for freeze limits.
+    let mut limits = RiskLimits::default();
+    let nifty_canonical = InstrumentId::try_new(Exchange::Nse, "NIFTY").unwrap();
+    limits
+        .freeze_limits
+        .insert(nifty_canonical.clone(), Quantity::from_u64(1800));
+
+    let engine = SharedRiskEngine::new(RiskEngine::new(limits, OtrConfig::default()));
+    let slicer = FreezeLimitSlicer::from_risk_engine(engine.clone());
+
+    // Broker-tokenized incoming order must still resolve via canonical fallback.
+    let parent = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(77),
+        InstrumentId::try_new(Exchange::Nse, "NIFTY")
+            .unwrap()
+            .with_token("99926000"),
+        OrderSide::Buy,
+        OrderType::Limit(Price::from_rupees("22500.00").unwrap()),
+        Quantity::from_u64(2500),
+        "algo-freeze-sync",
+    );
+
+    let plan_before = slicer.plan(&parent).unwrap();
+    assert_eq!(
+        plan_before
+            .legs
+            .iter()
+            .map(|l| l.quantity.value().to_string())
+            .collect::<Vec<_>>(),
+        ["1800", "700"]
+    );
+
+    // Dynamically tighten freeze in SharedRiskEngine (SEBI revision) with zero slicer reconfiguration.
+    engine.with(|e| {
+        e.limits
+            .freeze_limits
+            .insert(nifty_canonical, Quantity::from_u64(900));
+    });
+
+    let plan_after = slicer.plan(&parent).unwrap();
+    assert_eq!(
+        plan_after
+            .legs
+            .iter()
+            .map(|l| l.quantity.value().to_string())
+            .collect::<Vec<_>>(),
+        ["900", "900", "700"]
     );
 }

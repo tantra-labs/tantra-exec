@@ -9,14 +9,15 @@
 //! arithmetic over integers — no floating point, ever.
 //!
 //! # Module map
-//! - [`freeze`] — [`FreezeLimitCatalog`] of per-scrip freeze quantities
-//!   (CSV/JSON master-data loaders + builtin index constants)
+//! - [`freeze`] — [`FreezeLimitSource`] port (backed by [`tantra_risk::SharedRiskEngine`])
+//!   and CSV/JSON master-data loader ([`FreezeLimitCatalog`])
 //! - [`slice`] — [`FreezeLimitSlicer`]: parent → `N = ⌈Q/Qfreeze⌉` children
-//!   with synchronized client IDs, plus the placement orchestrator
+//!   with deterministic, synchronized client IDs, plus the placement orchestrator
 //! - [`iceberg`] — native (Kite variety `iceberg`) and synthetic iceberg
 //!   engines with visible-quantity legging
 //! - [`twap`] — time-weighted schedule with deterministic zero-float Gaussian
-//!   jitter and limit-chase re-pricing
+//!   jitter, injected [`SlicerClock`], crash-resumable [`ParentOrderStore`],
+//!   and limit-chase re-pricing
 //! - [`jitter`] — deterministic integer jitter source (mulberry32 / Irwin–Hall)
 //!
 //! # Domain purity
@@ -24,8 +25,9 @@
 //! [`twap::TwapPlan::build`]) are pure: they take an explicit `start` timestamp,
 //! never query the clock, and mutate nothing. Runtime orchestrators
 //! ([`slice::place_slice_plan`], [`iceberg::run_synthetic_iceberg`],
-//! [`twap::run_twap`]) drive a [`tantra_exec_core::BrokerExecutor`] +
-//! [`tantra_exec_core::ExecutionStream`] pair and are the only I/O layer.
+//! [`twap::run_twap`], [`twap::run_twap_with`]) drive a
+//! [`tantra_exec_core::BrokerExecutor`] + [`tantra_exec_core::ExecutionStream`]
+//! pair with injected clock & durable state store.
 
 pub mod freeze;
 pub mod iceberg;
@@ -33,14 +35,23 @@ pub mod jitter;
 pub mod slice;
 pub mod twap;
 
-pub use freeze::{FreezeLimitCatalog, FreezeLimitRecord, builtin_index_freezes};
+pub use freeze::{
+    FreezeLimit, FreezeLimitCatalog, FreezeLimitRecord, FreezeLimitSource, builtin_index_freezes,
+};
 pub use iceberg::{
     IcebergLegging, MAX_NATIVE_ICEBERG_LEGS, MIN_NATIVE_ICEBERG_LEGS, SyntheticIcebergOutcome,
     display_legs, native_leg_count, place_native_iceberg, run_synthetic_iceberg,
 };
 pub use jitter::JitterSource;
-pub use slice::{FreezeLimitSlicer, SliceLeg, SlicePlan, place_slice_plan, plan_against_limit};
-pub use twap::{TwapChase, TwapConfig, TwapLeg, TwapOutcome, TwapPlan, run_twap};
+pub use slice::{
+    FreezeLimitSlicer, SliceLeg, SlicePlan, deterministic_leg_client_id, place_slice_plan,
+    plan_against_limit,
+};
+pub use twap::{
+    FileParentOrderStore, InMemoryParentOrderStore, ParentLegState, ParentLegStatus,
+    ParentOrderState, ParentOrderStore, SlicerClock, SystemSlicerClock, TwapChase, TwapConfig,
+    TwapLeg, TwapOutcome, TwapPlan, run_twap, run_twap_with,
+};
 
 // Canonical domain re-exports for caller convenience.
 pub use tantra_core::{Exchange, OrderRequest, Price, Quantity};

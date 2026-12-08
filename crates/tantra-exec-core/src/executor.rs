@@ -19,6 +19,7 @@ use crate::bracket::{
 use crate::decimal::quantity_to_u32_exact;
 use crate::error::BrokerError;
 use crate::margin::BasketMarginEstimate;
+use crate::order_norm::ValidatedOrder;
 use crate::tag::OrderTag;
 use crate::types::{BrokerHealth, BrokerMargins, BrokerPosition, OrderSnapshot};
 use tantra_core::Product;
@@ -81,6 +82,12 @@ pub trait BrokerExecutor: Send + Sync {
 
     /// Place a new order with the broker.
     async fn place_order(&self, req: OrderRequest) -> Result<OrderAck, BrokerError>;
+
+    /// Place an order already proven valid against an [`crate::InstrumentSpec`]
+    /// and SEBI algorithm tag rules.
+    async fn place_validated_order(&self, order: ValidatedOrder) -> Result<OrderAck, BrokerError> {
+        self.place_order(order.into_inner()).await
+    }
 
     /// Cancel an active order by broker order ID.
     async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError>;
@@ -375,6 +382,10 @@ impl<T: BrokerExecutor + ?Sized> BrokerExecutor for Arc<T> {
         (**self).place_order(req).await
     }
 
+    async fn place_validated_order(&self, order: ValidatedOrder) -> Result<OrderAck, BrokerError> {
+        (**self).place_validated_order(order).await
+    }
+
     async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {
         (**self).cancel_order(order_id).await
     }
@@ -460,6 +471,10 @@ impl<E: BrokerExecutor> BrokerExecutor for RiskGatedExecutor<E> {
 
     async fn place_order(&self, req: OrderRequest) -> Result<OrderAck, BrokerError> {
         self.place_order(req).await
+    }
+
+    async fn place_validated_order(&self, order: ValidatedOrder) -> Result<OrderAck, BrokerError> {
+        self.place_order(order.into_inner()).await
     }
 
     async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {

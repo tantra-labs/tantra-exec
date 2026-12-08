@@ -1,24 +1,67 @@
-//! Scrip freeze-quantity catalog (NSE/BSE master data).
+//! Scrip freeze-quantity source port and master-data parser (NSE/BSE).
 //!
 //! Exchange scrip-level and contract-level freeze quantities cap the quantity
-//! of a single exchange order. Regulatory constants (plan §3.4):
+//! of a single exchange order. The canonical runtime source of truth is
+//! [`tantra_risk::SharedRiskEngine`] (`limits().freeze_limits`) exposed via
+//! [`FreezeLimitSource`]; [`FreezeLimitCatalog`] serves as an NSE/BSE CSV/JSON
+//! master-data parser that can either populate `RiskLimits::freeze_limits` or
+//! act as a test [`FreezeLimitSource`].
+//!
+//! Regulatory constants (plan §3.4):
 //! - NIFTY index derivatives: 1,800 (36 lots) max per order
 //! - BANKNIFTY: 900 (30 lots) max per order
 //! - FINNIFTY / MIDCPNIFTY: 1,800 max per order
-//! - Single-stock equities: vary per scrip, loaded from instrument master
-//!   (bhavcopy / kite instruments dump) via [`FreezeLimitCatalog::from_csv`]
-//!   or [`FreezeLimitCatalog::from_json`].
-//!
-//! Lookups prefer the broker instrument token (exact) and fall back to the
-//! canonical upper-case symbol on the instrument's declared exchange.
 
 use std::collections::HashMap;
 
-use tantra_core::{Exchange, InstrumentId};
-use tantra_exec_core::BrokerError;
-
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use tantra_core::{Exchange, InstrumentId, Quantity};
+use tantra_exec_core::BrokerError;
+use tantra_risk::{RiskEngine, SharedRiskEngine};
+
+/// Read-only port supplying the exchange freeze quantity for an instrument.
+///
+/// Implemented directly for [`SharedRiskEngine`] and [`RiskEngine`] so the
+/// slicer and pre-trade risk gate always read from a single authoritative
+/// table (gap 0017).
+pub trait FreezeLimitSource: Send + Sync {
+    /// Returns the active freeze limit for `instrument`, or `None` when
+    /// unlimited / unconfigured.
+    fn freeze_limit(&self, instrument: &InstrumentId) -> Option<FreezeLimit>;
+}
+
+fn lookup_freeze_in_map(
+    map: &HashMap<InstrumentId, Quantity>,
+    instrument: &InstrumentId,
+) -> Option<FreezeLimit> {
+    let found = map.get(instrument).or_else(|| {
+        // `RiskLimits::freeze_limits` keys often omit broker tokens/ISINs
+        // (e.g. deserialized `"NSE:NIFTY"`), so fall back to canonical `(exchange, symbol)`.
+        InstrumentId::try_new(instrument.exchange(), instrument.symbol())
+            .ok()
+            .and_then(|canonical| map.get(&canonical))
+    });
+    found
+        .and_then(|qty| qty.value().to_u64())
+        .filter(|&qty| qty > 0)
+        .map(|freeze_quantity| FreezeLimit {
+            freeze_quantity,
+            lot_size: None,
+        })
+}
+
+impl FreezeLimitSource for RiskEngine {
+    fn freeze_limit(&self, instrument: &InstrumentId) -> Option<FreezeLimit> {
+        lookup_freeze_in_map(&self.limits().freeze_limits, instrument)
+    }
+}
+
+impl FreezeLimitSource for SharedRiskEngine {
+    fn freeze_limit(&self, instrument: &InstrumentId) -> Option<FreezeLimit> {
+        self.read(|engine| engine.freeze_limit(instrument))
+    }
+}
 
 /// One catalog record: the freeze cap for a single instrument.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +116,17 @@ impl FreezeLimitRecord {
             lot_size,
         })
     }
+
+    /// Convert to the canonical `(InstrumentId, Quantity)` pair expected by
+    /// `tantra_risk::RiskLimits::freeze_limits`.
+    pub fn to_risk_entry(&self) -> Result<(InstrumentId, Quantity), BrokerError> {
+        let mut id = InstrumentId::try_new(self.exchange, &self.symbol)
+            .map_err(|e| BrokerError::InvalidRequest(e.to_string()))?;
+        if let Some(token) = &self.token {
+            id = id.with_token(token.clone());
+        }
+        Ok((id, Quantity::from_u64(self.freeze_quantity)))
+    }
 }
 
 /// Lookup result: the applicable freeze limit plus optional lot size.
@@ -84,20 +138,23 @@ pub struct FreezeLimit {
     pub lot_size: Option<u64>,
 }
 
-/// Catalog of per-instrument freeze quantities with optional default cap.
+/// Master-data parser/adapter for per-instrument freeze quantities.
 ///
-/// # Semantics
-/// - `slicing_limit(instrument)`: returns the applicable cap — token match
-///   first, then symbol match; `None` means "no catalog entry, no default"
-///   and the slicer passes the parent through unsliced.
-/// - Loads reject conflicting duplicate keys; identical duplicates are
-///   accepted idempotently so repeated master-data refreshes are safe.
+/// Runtime wiring should load records into [`tantra_risk::RiskLimits::freeze_limits`]
+/// (via [`FreezeLimitCatalog::to_risk_freeze_limits`]) and pass [`SharedRiskEngine`]
+/// as the slicer's [`FreezeLimitSource`] so gate and slicer share one source of truth.
 #[derive(Debug, Clone, Default)]
 pub struct FreezeLimitCatalog {
     records: Vec<FreezeLimitRecord>,
     by_symbol: HashMap<(Exchange, String), usize>,
     by_token: HashMap<(Exchange, String), usize>,
     default_freeze: Option<u64>,
+}
+
+impl FreezeLimitSource for FreezeLimitCatalog {
+    fn freeze_limit(&self, instrument: &InstrumentId) -> Option<FreezeLimit> {
+        self.slicing_limit(instrument)
+    }
 }
 
 impl FreezeLimitCatalog {
@@ -158,6 +215,19 @@ impl FreezeLimitCatalog {
     pub fn with_default_freeze(mut self, zero_fraction: Option<u64>) -> Self {
         self.default_freeze = zero_fraction;
         self
+    }
+
+    /// Export all parsed limits into the canonical map keyed by `(Exchange, symbol)`
+    /// for loading into `tantra_risk::RiskLimits::freeze_limits`.
+    pub fn to_risk_freeze_limits(&self) -> HashMap<InstrumentId, Quantity> {
+        self.records
+            .iter()
+            .filter_map(|record| {
+                InstrumentId::try_new(record.exchange, &record.symbol)
+                    .ok()
+                    .map(|id| (id, Quantity::from_u64(record.freeze_quantity)))
+            })
+            .collect()
     }
 
     /// Exact record for an instrument (token first, then canonical symbol).
@@ -356,7 +426,7 @@ impl FreezeLimitCatalog {
 }
 
 /// Canonical SEBI-relevant index freeze constants (plan §3.4); master-data
-/// loaders should override these with live values when available.
+/// loaders should load these into `RiskLimits::freeze_limits`.
 pub fn builtin_index_freezes() -> Vec<FreezeLimitRecord> {
     let mut records = Vec::new();
     for (exchange, symbol, freeze, lot) in [

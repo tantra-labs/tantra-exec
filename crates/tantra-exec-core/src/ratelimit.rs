@@ -19,6 +19,8 @@
 //!    A waiter checks its own shared grant flag to learn its fate — no scans.
 //! 3. Token accounting is exact [`rust_decimal::Decimal`] math. No floats, so
 //!    grant cadence is deterministic across architectures.
+//! 4. Monotonic time comes from an injectable [`RateClock`] backed by
+//!    [`tokio::time::Instant`], enabling deterministic paused-clock tests.
 
 use async_trait::async_trait;
 use rust_decimal::prelude::ToPrimitive;
@@ -28,9 +30,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tantra_core::{OrderAck, OrderRequest, OrderStatus, Price, Quantity};
 use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -38,7 +41,194 @@ use crate::bracket::{BracketCapabilities, BracketOrderSpec, BracketTicket, StopU
 use crate::error::BrokerError;
 use crate::executor::BrokerExecutor;
 use crate::margin::BasketMarginEstimate;
+use crate::order_norm::ValidatedOrder;
 use crate::types::{BrokerHealth, BrokerMargins, BrokerPosition, OrderSnapshot};
+
+/// Bounded default wait duration for [`TokenBucketRateLimiter::acquire`].
+pub const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// Monotonic clock abstraction for token bucket refill calculations.
+pub trait RateClock: Send + Sync {
+    /// Current monotonic instant.
+    fn now(&self) -> Instant;
+}
+
+/// Default production/test clock backed by [`tokio::time::Instant::now`]
+/// (honors `tokio::time::pause()` and `tokio::time::advance()`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TokioRateClock;
+
+impl RateClock for TokioRateClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// Traffic class isolating separate broker rate budgets.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RateClass {
+    /// Order placement, bracket submission, emergency/limit cancellations.
+    Order,
+    /// Non-mutating reads: order book, positions, margins, status, health probes.
+    Read,
+    /// Order modifications / trailing-stop adjustments.
+    Modify,
+}
+
+impl RateClass {
+    /// Canonical lowercase label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Order => "order",
+            Self::Read => "read",
+            Self::Modify => "modify",
+        }
+    }
+}
+
+/// Composite key isolating rate limits per `(broker, account_id, class)`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct RateLimitKey {
+    /// Venue identifier (e.g. `"zerodha"`, `"upstox"`, `"angelone"`).
+    pub broker: String,
+    /// Client/API account identifier (`"default"` when unspecified).
+    pub account_id: String,
+    /// Traffic class (`Order`, `Read`, `Modify`).
+    pub class: RateClass,
+}
+
+impl RateLimitKey {
+    /// Construct a new [`RateLimitKey`].
+    pub fn new(broker: impl Into<String>, account_id: impl Into<String>, class: RateClass) -> Self {
+        Self {
+            broker: broker.into(),
+            account_id: account_id.into(),
+            class,
+        }
+    }
+}
+
+/// Backing store port for distributed (Redis/DB) or in-process per-key rate buckets.
+#[async_trait]
+pub trait RateLimitStore: Send + Sync {
+    /// Attempt an immediate non-blocking acquisition for `(key, cost)` without queueing.
+    async fn try_acquire(
+        &self,
+        key: &RateLimitKey,
+        config: &RateLimiterConfig,
+        cost: Decimal,
+    ) -> Result<bool, BrokerError>;
+
+    /// Query currently available tokens for `key`.
+    async fn available_tokens(
+        &self,
+        key: &RateLimitKey,
+        config: &RateLimiterConfig,
+    ) -> Result<Decimal, BrokerError>;
+
+    /// Adaptively update bucket capacity/rate for `key`.
+    async fn set_limits(
+        &self,
+        key: &RateLimitKey,
+        capacity_tokens: Decimal,
+        refill_rate_per_sec: Decimal,
+    ) -> Result<(), BrokerError>;
+}
+
+/// Process-local in-memory implementation of [`RateLimitStore`] keyed by [`RateLimitKey`].
+pub struct InMemoryRateLimitStore {
+    clock: Arc<dyn RateClock>,
+    buckets: Mutex<BTreeMap<RateLimitKey, Arc<TokenBucketRateLimiter>>>,
+}
+
+impl Default for InMemoryRateLimitStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for InMemoryRateLimitStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryRateLimitStore").finish()
+    }
+}
+
+impl InMemoryRateLimitStore {
+    /// Create an in-memory store driven by [`TokioRateClock`].
+    pub fn new() -> Self {
+        Self::with_clock(Arc::new(TokioRateClock))
+    }
+
+    /// Create an in-memory store with an explicit [`RateClock`].
+    pub fn with_clock(clock: Arc<dyn RateClock>) -> Self {
+        Self {
+            clock,
+            buckets: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    async fn bucket_for(
+        &self,
+        key: &RateLimitKey,
+        config: &RateLimiterConfig,
+    ) -> Result<Arc<TokenBucketRateLimiter>, BrokerError> {
+        let mut map = self.buckets.lock().await;
+        if let Some(existing) = map.get(key) {
+            return Ok(existing.clone());
+        }
+        let label = format!("{}:{}:{}", key.broker, key.account_id, key.class.as_str());
+        let limiter = Arc::new(
+            TokenBucketRateLimiter::with_clock(config.clone(), self.clock.clone())?
+                .with_broker(label),
+        );
+        map.insert(key.clone(), limiter.clone());
+        Ok(limiter)
+    }
+}
+
+#[async_trait]
+impl RateLimitStore for InMemoryRateLimitStore {
+    async fn try_acquire(
+        &self,
+        key: &RateLimitKey,
+        config: &RateLimiterConfig,
+        cost: Decimal,
+    ) -> Result<bool, BrokerError> {
+        let bucket = self.bucket_for(key, config).await?;
+        bucket.try_acquire(RequestPriority::Normal, cost).await
+    }
+
+    async fn available_tokens(
+        &self,
+        key: &RateLimitKey,
+        config: &RateLimiterConfig,
+    ) -> Result<Decimal, BrokerError> {
+        let bucket = self.bucket_for(key, config).await?;
+        Ok(bucket.available_tokens().await)
+    }
+
+    async fn set_limits(
+        &self,
+        key: &RateLimitKey,
+        capacity_tokens: Decimal,
+        refill_rate_per_sec: Decimal,
+    ) -> Result<(), BrokerError> {
+        let seed = RateLimiterConfig {
+            capacity_tokens,
+            refill_rate_per_sec,
+            initial_tokens: capacity_tokens,
+        };
+        let bucket = self.bucket_for(key, &seed).await?;
+        bucket
+            .set_limits(capacity_tokens, refill_rate_per_sec)
+            .await
+    }
+}
 
 /// Request urgency class controlling queue ordering in [`TokenBucketRateLimiter`].
 #[derive(
@@ -176,14 +366,30 @@ impl BrokerRateCatalog {
         }
     }
 
-    /// Preset for a broker adapter name (default limits for unknown brokers).
-    pub fn for_broker(name: &str) -> RateLimiterConfig {
+    /// Preset for a broker adapter name and traffic class; returns
+    /// [`BrokerError::InvalidRequest`] for unknown broker names.
+    pub fn for_broker_class(
+        name: &str,
+        class: RateClass,
+    ) -> Result<RateLimiterConfig, BrokerError> {
         match name {
-            "zerodha" => Self::zerodha_orders(),
-            "upstox" => Self::upstox(),
-            "angelone" => Self::angelone(),
-            _ => RateLimiterConfig::default(),
+            "zerodha" => Ok(match class {
+                RateClass::Order | RateClass::Modify => Self::zerodha_orders(),
+                RateClass::Read => Self::zerodha_general(),
+            }),
+            "upstox" => Ok(Self::upstox()),
+            "angelone" => Ok(Self::angelone()),
+            "mock" | "paper" | "sim" => Ok(RateLimiterConfig::default()),
+            _ => Err(BrokerError::InvalidRequest(format!(
+                "unknown broker rate limit preset: `{name}`"
+            ))),
         }
+    }
+
+    /// Order-class preset for a broker adapter name; returns
+    /// [`BrokerError::InvalidRequest`] for unknown broker names.
+    pub fn for_broker(name: &str) -> Result<RateLimiterConfig, BrokerError> {
+        Self::for_broker_class(name, RateClass::Order)
     }
 }
 
@@ -211,7 +417,6 @@ impl BucketState {
         }
         let rate = self.config.refill_rate_per_sec;
         if rate <= Decimal::ZERO {
-            // Refills disabled: park for the capped interval; deadline handles it.
             return Duration::from_secs(1);
         }
         seconds_to_duration((cost - self.tokens) / rate)
@@ -232,13 +437,9 @@ fn seconds_to_duration(secs: Decimal) -> Duration {
 }
 
 /// Adaptive token-bucket rate limiter with strict-priority wait queues.
-///
-/// A newly arriving [`RequestPriority::Immediate`] requester consumes tokens
-/// ahead of ALL queued lower-priority waiters whenever the fast path can fire
-/// (tokens available, no strictly higher waiter) — kill-switch commands do not
-/// sit behind passive order-flow queues.
 pub struct TokenBucketRateLimiter {
     broker: String,
+    clock: Arc<dyn RateClock>,
     state: Mutex<BucketState>,
 }
 
@@ -251,16 +452,26 @@ impl std::fmt::Debug for TokenBucketRateLimiter {
 }
 
 impl TokenBucketRateLimiter {
-    /// Create a validated rate limiter.
+    /// Create a validated rate limiter backed by [`TokioRateClock`].
     pub fn new(config: RateLimiterConfig) -> Result<Self, BrokerError> {
+        Self::with_clock(config, Arc::new(TokioRateClock))
+    }
+
+    /// Create a validated rate limiter with an injected monotonic clock.
+    pub fn with_clock(
+        config: RateLimiterConfig,
+        clock: Arc<dyn RateClock>,
+    ) -> Result<Self, BrokerError> {
         let config = config.validated()?;
         let tokens = config.initial_tokens;
+        let now = clock.now();
         Ok(Self {
             broker: "generic".into(),
+            clock,
             state: Mutex::new(BucketState {
                 config,
                 tokens,
-                last_update: Instant::now(),
+                last_update: now,
                 waiters: BTreeMap::new(),
             }),
         })
@@ -279,7 +490,13 @@ impl TokenBucketRateLimiter {
 
     /// Create a limiter from the documented preset for the broker name.
     pub fn for_broker(name: &str) -> Result<Self, BrokerError> {
-        Ok(Self::new(BrokerRateCatalog::for_broker(name))?.with_broker(name))
+        Ok(Self::new(BrokerRateCatalog::for_broker(name)?)?.with_broker(name))
+    }
+
+    /// Create a limiter from the documented preset for `(name, class)`.
+    pub fn for_broker_class(name: &str, class: RateClass) -> Result<Self, BrokerError> {
+        let cfg = BrokerRateCatalog::for_broker_class(name, class)?;
+        Ok(Self::new(cfg)?.with_broker(format!("{name}:{}", class.as_str())))
     }
 
     /// Adaptively reconfigure capacity & refill rate, clamping the balance.
@@ -294,21 +511,19 @@ impl TokenBucketRateLimiter {
             initial_tokens: capacity_tokens,
         }
         .validated()?;
+        let now = self.clock.now();
         let mut state = self.state.lock().await;
-        state.config = RateLimiterConfig {
-            capacity_tokens: config.capacity_tokens,
-            refill_rate_per_sec: config.refill_rate_per_sec,
-            initial_tokens: config.initial_tokens,
-        };
-        state.last_update = Instant::now();
+        state.config = config.clone();
+        state.last_update = now;
         state.tokens = state.tokens.min(config.capacity_tokens);
         Ok(())
     }
 
     /// Current token balance (observability/tests).
     pub async fn available_tokens(&self) -> Decimal {
+        let now = self.clock.now();
         let mut state = self.state.lock().await;
-        Self::refill(&mut state, Instant::now());
+        Self::refill(&mut state, now);
         state.tokens
     }
 
@@ -323,10 +538,6 @@ impl TokenBucketRateLimiter {
     }
 
     /// Try consuming `cost` tokens right now without queueing.
-    ///
-    /// Succeeds only if tokens are available, no strictly higher-priority
-    /// waiter is queued, and no same-priority waiter precedes us — the exact
-    /// conditions under which an immediate grant would occur in [`Self::acquire`].
     pub async fn try_acquire(
         &self,
         priority: RequestPriority,
@@ -338,8 +549,9 @@ impl TokenBucketRateLimiter {
             ));
         }
         let level = priority.level();
+        let now = self.clock.now();
         let mut state = self.state.lock().await;
-        Self::refill(&mut state, Instant::now());
+        Self::refill(&mut state, now);
 
         let strictly_higher_waiting = state.waiters.range(..level).any(|(_, q)| !q.is_empty());
         let same_level_waiting = state
@@ -356,10 +568,7 @@ impl TokenBucketRateLimiter {
         }
     }
 
-    /// Consume tokens, queueing behind strictly higher-priority waiters until
-    /// granted. Waits up to `max_wait`; on expiry the waiter is deregistered
-    /// and [`BrokerError::RateLimited`] is returned (tokens already spent on our
-    /// behalf by a racing grant still complete as success).
+    /// Consume tokens, queueing behind strictly higher-priority waiters until granted.
     pub async fn acquire_for(
         &self,
         priority: RequestPriority,
@@ -371,7 +580,7 @@ impl TokenBucketRateLimiter {
                 "token cost must be positive".into(),
             ));
         }
-        let deadline = Instant::now() + max_wait;
+        let deadline = self.clock.now() + max_wait;
         let level = priority.level();
         let ticket = Arc::new(Notify::new());
         let core = Arc::new(WaiterCore {
@@ -382,16 +591,14 @@ impl TokenBucketRateLimiter {
         let mut registered = false;
 
         loop {
-            let now = Instant::now();
+            let now = self.clock.now();
             let mut state = self.state.lock().await;
             Self::refill(&mut state, now);
 
-            // 1. Racing grant? Tokens were deducted on our behalf — success.
             if core.granted.load(Ordering::SeqCst) {
                 return Ok(());
             }
 
-            // 2. Deadline expired with no grant: deregister and fail.
             if now >= deadline {
                 if registered {
                     Self::deregister(&self.broker, &mut state, level, &core);
@@ -404,10 +611,6 @@ impl TokenBucketRateLimiter {
                 )));
             }
 
-            // 3. Fast path: if we can be served right now without joining a
-            //    queue (no strictly higher waiter, we would be first at our
-            //    level), skip the queue entirely — this is what makes
-            //    Immediate/kill-switch grants sub-millisecond.
             if !registered {
                 let strictly_higher_waiting =
                     state.waiters.range(..level).any(|(_, q)| !q.is_empty());
@@ -420,7 +623,6 @@ impl TokenBucketRateLimiter {
                     state.tokens -= cost;
                     return Ok(());
                 }
-                // Subscribe: join our priority queue.
                 state
                     .waiters
                     .entry(level)
@@ -435,16 +637,14 @@ impl TokenBucketRateLimiter {
                 );
             }
 
-            // 4. Grant pass: service eligible heads (ours may be granted here).
             Self::dispatch(&self.broker, &mut state);
             if core.granted.load(Ordering::SeqCst) {
                 return Ok(());
             }
 
-            // 5. Park until either a grant notification or a budget-accrual
-            //    timer wakes us (capped, so nothing can strand us).
             let park_delay = state
                 .time_to_afford(cost)
+                .min(deadline.saturating_duration_since(now))
                 .clamp(Duration::from_millis(1), Duration::from_secs(1));
             drop(state);
 
@@ -455,18 +655,15 @@ impl TokenBucketRateLimiter {
         }
     }
 
-    /// Consume tokens with a default one-day budget; production call sites
-    /// should prefer [`Self::acquire_for`] with bounded waits.\npub async fn acquire(
+    /// Consume tokens with a bounded [`DEFAULT_MAX_WAIT`] timeout.
     pub async fn acquire(
         &self,
         priority: RequestPriority,
         cost: Decimal,
     ) -> Result<(), BrokerError> {
-        self.acquire_for(priority, cost, Duration::from_secs(24 * 60 * 60))
-            .await
+        self.acquire_for(priority, cost, DEFAULT_MAX_WAIT).await
     }
 
-    /// Internal: elapsed-time token accrual, clamped to capacity.
     fn refill(state: &mut BucketState, now: Instant) {
         let elapsed = now.saturating_duration_since(state.last_update);
         state.last_update = now;
@@ -479,9 +676,6 @@ impl TokenBucketRateLimiter {
         state.tokens = (state.tokens + accrual).min(state.config.capacity_tokens);
     }
 
-    /// Internal: grant pass. Iterates priority levels in strict order; grants
-    /// the head of an affordable level, pops it, and continues; stops at the
-    /// first unaffordable head (lower priorities must not steal its budget).
     fn dispatch(broker: &str, state: &mut BucketState) {
         loop {
             let head = state
@@ -495,7 +689,7 @@ impl TokenBucketRateLimiter {
                 return;
             };
             if state.tokens < head_core.cost {
-                return; // Strict priority: never skip ahead of a richer waiter.
+                return;
             }
             state.tokens -= head_core.cost;
             head_core.granted.store(true, Ordering::SeqCst);
@@ -503,12 +697,9 @@ impl TokenBucketRateLimiter {
             let q_len = state.waiters.get(&level).map(|q| q.len()).unwrap_or(0);
             crate::telemetry::set_queue_depth(broker, priority_level_str(level), q_len as i64);
             head_core.ticket.notify_one();
-            // Loop again: the freed budget may satisfy same/lower-priority heads.
         }
     }
 
-    /// Internal: remove one identity from its queue (used on grant-pop and
-    /// timeout-deregister).
     fn pop_waiter(state: &mut BucketState, core: &Arc<WaiterCore>) {
         for queue in state.waiters.values_mut() {
             if queue
@@ -523,7 +714,6 @@ impl TokenBucketRateLimiter {
         warn!("rate limiter: waiter identity not found in queue (invariant violated?)");
     }
 
-    /// Internal: timeout-deregister a specific waiter identity.
     fn deregister(broker: &str, state: &mut BucketState, level: u8, core: &Arc<WaiterCore>) {
         if let Some(queue) = state.waiters.get_mut(&level)
             && let Some(idx) = queue.iter().position(|w| Arc::ptr_eq(w, core))
@@ -533,50 +723,83 @@ impl TokenBucketRateLimiter {
             crate::telemetry::set_queue_depth(broker, priority_level_str(level), q_len as i64);
             return;
         }
-        // Defensive sweep across all levels (should never be needed).
         Self::pop_waiter(state, core);
         let q_len = state.waiters.get(&level).map(|q| q.len()).unwrap_or(0);
         crate::telemetry::set_queue_depth(broker, priority_level_str(level), q_len as i64);
     }
 }
 
-/// Generic [`BrokerExecutor`] wrapper that meters every call through a
-/// per-broker token bucket with priority-ordered waiting.
-///
-/// | Operation | Priority |
-/// |-----------|----------|
-/// | place / modify | Normal |
-/// | cancel | High |
-/// | kill-switch cancel ([`Self::cancel_order_now`]) | Immediate |
-/// | order-book / positions / margins / status / health probes | Low |
-///
-/// Fetch-class traffic is explicitly background-prioritized so portfolio
-/// polls can never delay order placements or cancellations.
+/// Generic [`BrokerExecutor`] wrapper that meters every call through per-class,
+/// per-account token buckets with priority-ordered waiting.
 pub struct RateLimitedBroker<E: BrokerExecutor> {
     inner: E,
-    limiter: Arc<TokenBucketRateLimiter>,
+    account_id: String,
+    orders: Arc<TokenBucketRateLimiter>,
+    modify: Arc<TokenBucketRateLimiter>,
+    read: Arc<TokenBucketRateLimiter>,
     max_wait: Duration,
 }
 
 impl<E: BrokerExecutor> RateLimitedBroker<E> {
-    /// Wrap a broker executor with the documented preset for its `name()`.
+    /// Wrap a broker executor with the documented per-class presets for its `name()`.
     pub fn preset(inner: E) -> Result<Self, BrokerError> {
-        let limiter = TokenBucketRateLimiter::for_broker(inner.name())?;
+        Self::preset_for_account(inner, "default")
+    }
+
+    /// Wrap a broker executor with per-class presets scoped to `account_id`.
+    pub fn preset_for_account(
+        inner: E,
+        account_id: impl Into<String>,
+    ) -> Result<Self, BrokerError> {
+        let account_id = account_id.into();
+        let name = inner.name();
+        let order_cfg = BrokerRateCatalog::for_broker_class(name, RateClass::Order)?;
+        let modify_cfg = BrokerRateCatalog::for_broker_class(name, RateClass::Modify)?;
+        let read_cfg = BrokerRateCatalog::for_broker_class(name, RateClass::Read)?;
+
+        let orders = Arc::new(
+            TokenBucketRateLimiter::new(order_cfg)?
+                .with_broker(format!("{name}:{account_id}:order")),
+        );
+        // Zerodha counts place/modify/cancel against the single 3/s order bucket.
+        let modify = if name == "zerodha" {
+            orders.clone()
+        } else {
+            Arc::new(
+                TokenBucketRateLimiter::new(modify_cfg)?
+                    .with_broker(format!("{name}:{account_id}:modify")),
+            )
+        };
+        let read = Arc::new(
+            TokenBucketRateLimiter::new(read_cfg)?.with_broker(format!("{name}:{account_id}:read")),
+        );
         Ok(Self {
             inner,
-            limiter: Arc::new(limiter),
+            account_id,
+            orders,
+            modify,
+            read,
             max_wait: Duration::from_secs(2),
         })
     }
 
-    /// Wrap a broker executor with an explicit limiter configuration.
+    /// Wrap a broker executor with a single explicit limiter configuration shared
+    /// across all traffic classes.
     pub fn with_config(inner: E, config: RateLimiterConfig) -> Result<Self, BrokerError> {
-        let limiter = TokenBucketRateLimiter::new(config)?.with_broker(inner.name());
+        let limiter = Arc::new(TokenBucketRateLimiter::new(config)?.with_broker(inner.name()));
         Ok(Self {
             inner,
-            limiter: Arc::new(limiter),
+            account_id: "default".into(),
+            orders: limiter.clone(),
+            modify: limiter.clone(),
+            read: limiter,
             max_wait: Duration::from_secs(2),
         })
+    }
+
+    /// Account identifier associated with this rate-limited wrapper.
+    pub fn account_id(&self) -> &str {
+        &self.account_id
     }
 
     /// Override the maximum time an acquire will spend queueing.
@@ -585,9 +808,19 @@ impl<E: BrokerExecutor> RateLimitedBroker<E> {
         self
     }
 
-    /// Shared limiter handle (for metrics/observability).
+    /// Shared order-class limiter handle (for metrics/observability).
     pub fn limiter(&self) -> &Arc<TokenBucketRateLimiter> {
-        &self.limiter
+        &self.orders
+    }
+
+    /// Read-class limiter handle (isolated from order placement).
+    pub fn read_limiter(&self) -> &Arc<TokenBucketRateLimiter> {
+        &self.read
+    }
+
+    /// Modify-class limiter handle.
+    pub fn modify_limiter(&self) -> &Arc<TokenBucketRateLimiter> {
+        &self.modify
     }
 
     /// Underlying executor.
@@ -595,8 +828,17 @@ impl<E: BrokerExecutor> RateLimitedBroker<E> {
         &self.inner
     }
 
-    async fn budget_for(&self, priority: RequestPriority) -> Result<(), BrokerError> {
-        self.limiter
+    async fn budget_for(
+        &self,
+        class: RateClass,
+        priority: RequestPriority,
+    ) -> Result<(), BrokerError> {
+        let bucket = match class {
+            RateClass::Order => &self.orders,
+            RateClass::Modify => &self.modify,
+            RateClass::Read => &self.read,
+        };
+        bucket
             .acquire_for(priority, Decimal::ONE, self.max_wait)
             .await
             .map_err(|e| BrokerError::RateLimited(format!("token budget exhausted: {e}")))
@@ -604,7 +846,8 @@ impl<E: BrokerExecutor> RateLimitedBroker<E> {
 
     /// Kill-switch cancellation: jumps every queue at [`RequestPriority::Immediate`].
     pub async fn cancel_order_now(&self, order_id: &str) -> Result<(), BrokerError> {
-        self.budget_for(RequestPriority::Immediate).await?;
+        self.budget_for(RateClass::Order, RequestPriority::Immediate)
+            .await?;
         self.inner.cancel_order(order_id).await
     }
 }
@@ -616,17 +859,26 @@ impl<E: BrokerExecutor> BrokerExecutor for RateLimitedBroker<E> {
     }
 
     async fn health_check(&self) -> Result<BrokerHealth, BrokerError> {
-        self.budget_for(RequestPriority::Low).await?;
+        self.budget_for(RateClass::Read, RequestPriority::Low)
+            .await?;
         self.inner.health_check().await
     }
 
     async fn place_order(&self, req: OrderRequest) -> Result<OrderAck, BrokerError> {
-        self.budget_for(RequestPriority::Normal).await?;
+        self.budget_for(RateClass::Order, RequestPriority::Normal)
+            .await?;
         self.inner.place_order(req).await
     }
 
+    async fn place_validated_order(&self, order: ValidatedOrder) -> Result<OrderAck, BrokerError> {
+        self.budget_for(RateClass::Order, RequestPriority::Normal)
+            .await?;
+        self.inner.place_validated_order(order).await
+    }
+
     async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {
-        self.budget_for(RequestPriority::High).await?;
+        self.budget_for(RateClass::Order, RequestPriority::High)
+            .await?;
         self.inner.cancel_order(order_id).await
     }
 
@@ -636,14 +888,16 @@ impl<E: BrokerExecutor> BrokerExecutor for RateLimitedBroker<E> {
         new_price: Option<Price>,
         new_quantity: Option<Quantity>,
     ) -> Result<OrderAck, BrokerError> {
-        self.budget_for(RequestPriority::Normal).await?;
+        self.budget_for(RateClass::Modify, RequestPriority::Normal)
+            .await?;
         self.inner
             .modify_order(order_id, new_price, new_quantity)
             .await
     }
 
     async fn submit_bracket(&self, spec: BracketOrderSpec) -> Result<BracketTicket, BrokerError> {
-        self.budget_for(RequestPriority::Normal).await?;
+        self.budget_for(RateClass::Order, RequestPriority::Normal)
+            .await?;
         self.inner.submit_bracket(spec).await
     }
 
@@ -653,7 +907,8 @@ impl<E: BrokerExecutor> BrokerExecutor for RateLimitedBroker<E> {
         new_stop: Price,
         new_qty: Option<Quantity>,
     ) -> Result<StopUpdate, BrokerError> {
-        self.budget_for(RequestPriority::Normal).await?;
+        self.budget_for(RateClass::Modify, RequestPriority::Normal)
+            .await?;
         self.inner.modify_stop(bracket_id, new_stop, new_qty).await
     }
 
@@ -662,7 +917,8 @@ impl<E: BrokerExecutor> BrokerExecutor for RateLimitedBroker<E> {
     }
 
     async fn fetch_order_book(&self) -> Result<Vec<OrderSnapshot>, BrokerError> {
-        self.budget_for(RequestPriority::Low).await?;
+        self.budget_for(RateClass::Read, RequestPriority::Low)
+            .await?;
         self.inner.fetch_order_book().await
     }
 
@@ -670,17 +926,20 @@ impl<E: BrokerExecutor> BrokerExecutor for RateLimitedBroker<E> {
         &self,
         client_order_id: Uuid,
     ) -> Result<Option<OrderSnapshot>, BrokerError> {
-        self.budget_for(RequestPriority::Low).await?;
+        self.budget_for(RateClass::Read, RequestPriority::Low)
+            .await?;
         self.inner.find_by_client_order_id(client_order_id).await
     }
 
     async fn fetch_positions(&self) -> Result<Vec<BrokerPosition>, BrokerError> {
-        self.budget_for(RequestPriority::Low).await?;
+        self.budget_for(RateClass::Read, RequestPriority::Low)
+            .await?;
         self.inner.fetch_positions().await
     }
 
     async fn fetch_margins(&self) -> Result<BrokerMargins, BrokerError> {
-        self.budget_for(RequestPriority::Low).await?;
+        self.budget_for(RateClass::Read, RequestPriority::Low)
+            .await?;
         self.inner.fetch_margins().await
     }
 
@@ -688,12 +947,14 @@ impl<E: BrokerExecutor> BrokerExecutor for RateLimitedBroker<E> {
         &self,
         orders: &[OrderRequest],
     ) -> Result<BasketMarginEstimate, BrokerError> {
-        self.budget_for(RequestPriority::Low).await?;
+        self.budget_for(RateClass::Read, RequestPriority::Low)
+            .await?;
         self.inner.estimate_basket_margin(orders).await
     }
 
     async fn get_order_status(&self, order_id: &str) -> Result<OrderStatus, BrokerError> {
-        self.budget_for(RequestPriority::Low).await?;
+        self.budget_for(RateClass::Read, RequestPriority::Low)
+            .await?;
         self.inner.get_order_status(order_id).await
     }
 }

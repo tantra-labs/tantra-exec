@@ -11,8 +11,8 @@ pub mod sor;
 pub mod router {
     pub use crate::{
         BrokerCostModel, BrokerRegistration, BrokerStatus, CircuitState, HealthConfig,
-        HealthTracker, OtrBalanceConfig, OtrLedger, RehydrateReport, ResilientRouter, RoutePolicy,
-        RoutedAck, SorConfig, cost, health, otr, sor,
+        HealthTracker, OtrBalanceConfig, OtrLedger, ParentChildOrder, RehydrateReport,
+        ResilientRouter, RoutePolicy, RoutedAck, SorConfig, cost, health, otr, sor,
     };
 }
 
@@ -20,6 +20,6 @@ pub use cost::BrokerCostModel;
 pub use health::{CircuitState, HealthConfig, HealthTracker};
 pub use otr::{OtrBalanceConfig, OtrLedger};
 pub use sor::{
-    BrokerRegistration, BrokerStatus, RehydrateReport, ResilientRouter, RoutePolicy, RoutedAck,
-    SorConfig,
+    BrokerRegistration, BrokerStatus, ParentChildOrder, RehydrateReport, ResilientRouter,
+    RoutePolicy, RoutedAck, SorConfig,
 };
