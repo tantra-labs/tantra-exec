@@ -16,17 +16,17 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
 use tantra_core::{
     AccountId, Bar, Currency, FillReport, InstrumentId, Money, OrderRequest, OrderSide, OrderType,
-    Price, Quantity, Tick, TimeInForce,
+    PositionSide, Price, Quantity, Tick, TimeInForce,
 };
 
-use tantra_core::PositionSide;
 use tantra_ledger::portfolio::{AccountFillError, AccountState};
 
 use crate::book;
@@ -34,6 +34,7 @@ use crate::latency::NetworkLatency;
 use crate::lifecycle::{ExchangeError, ExchangeEvent, OrderState, WorkingOrder};
 use crate::mis::MisSquareOffManager;
 use crate::slippage::{AdverseFillModel, SlippageModel};
+use crate::span::{self, BasketMarginBreakdown, BasketMarginLeg, SpanMarginProvider};
 
 /// Computes total statutory fees (INR) for a fill given the order side and
 /// notional. Returned as a `Decimal` so the exchange can keep every cash
@@ -86,6 +87,9 @@ pub struct PaperExchange {
     pub(crate) cost_fn: Box<dyn FillCostFn>,
     pub(crate) last_prices: HashMap<InstrumentId, Price>,
     pub(crate) deposits: Vec<CashDeposit>,
+    pub(crate) span_provider: Option<Arc<dyn SpanMarginProvider>>,
+    pub(crate) span_trade_date: Option<NaiveDate>,
+    pub(crate) used_margin: Decimal,
 }
 
 impl fmt::Debug for PaperExchange {
@@ -99,6 +103,8 @@ impl fmt::Debug for PaperExchange {
             .field("fill_seq", &self.fill_seq)
             .field("order_seq", &self.order_seq)
             .field("deposits", &self.deposits)
+            .field("used_margin", &self.used_margin)
+            .field("span_trade_date", &self.span_trade_date)
             .field("cost_fn", &"Box<dyn FillCostFn>")
             .finish_non_exhaustive()
     }
@@ -128,7 +134,30 @@ impl PaperExchange {
             cost_fn: Box::new(ZeroFillCost),
             last_prices: HashMap::new(),
             deposits: Vec::new(),
+            span_provider: None,
+            span_trade_date: None,
+            used_margin: Decimal::ZERO,
         }
+    }
+
+    /// Configure an NSE SPAN risk-parameter provider keyed by contract and explicit trade date.
+    ///
+    /// When configured, short-opening F&O fills block SPAN + exposure margin (accounting for
+    /// same-underlying hedge benefits), closes release margin proportionally, and orders whose
+    /// required capital/margin exceeds `free_cash()` are rejected.
+    pub fn with_span_margin(
+        mut self,
+        provider: Arc<dyn SpanMarginProvider>,
+        trade_date: NaiveDate,
+    ) -> Self {
+        self.span_provider = Some(provider);
+        self.span_trade_date = Some(trade_date);
+        self
+    }
+
+    /// Update the active SPAN trade date explicitly (no wall clock read).
+    pub fn set_span_trade_date(&mut self, trade_date: NaiveDate) {
+        self.span_trade_date = Some(trade_date);
     }
 
     /// Credit an external deposit at the caller-supplied time; returns the new cash balance (INR).
@@ -214,6 +243,30 @@ impl PaperExchange {
         self
     }
 
+    /// Currently blocked SPAN + exposure margin (INR).
+    pub fn used_margin(&self) -> Decimal {
+        self.used_margin
+    }
+
+    /// Free cash available for new positions (`(cash - used_margin).max(0)`).
+    pub fn free_cash(&self) -> Decimal {
+        (self.account.cash.amount() - self.used_margin).max(Decimal::ZERO)
+    }
+
+    /// Estimate initial, final (hedged), and per-leg margins for `legs` on top of current positions.
+    pub fn estimate_basket_margin(
+        &self,
+        legs: &[BasketMarginLeg<'_>],
+    ) -> Result<BasketMarginBreakdown, ExchangeError> {
+        let positions = self.positions();
+        span::estimate_portfolio_basket_margin(
+            &positions,
+            legs,
+            self.span_provider.as_deref(),
+            self.span_trade_date,
+        )
+    }
+
     // ------------------------------------------------------------------
     // Order entry
     // ------------------------------------------------------------------
@@ -224,8 +277,10 @@ impl PaperExchange {
     /// no contra liquidity (neither feed depth nor a resting participant) is
     /// rejected with [`ExchangeError::NoMarketPrice`]; a zero/negative
     /// quantity order is accepted as a rejected order (a `Rejected` event is
-    /// emitted). Stop orders arm in `New` state and only match after their
-    /// trigger price is breached.
+    /// emitted). When a [`SpanMarginProvider`] is configured, orders whose
+    /// incremental cash/margin requirement exceeds free cash are rejected with
+    /// [`ExchangeError::InsufficientMargin`]. Stop orders arm in `New` state
+    /// and only match after their trigger price is breached.
     pub fn submit_order(
         &mut self,
         order: OrderRequest,
@@ -281,6 +336,30 @@ impl PaperExchange {
                 .unwrap_or(false);
             if !has_contra_participant && !has_feed_depth {
                 return Err(ExchangeError::NoMarketPrice(instrument));
+            }
+        }
+
+        // Pre-trade cash / SPAN margin check when a SPAN provider is configured.
+        if let Some(provider) = self.span_provider.as_deref() {
+            let trade_date = self.span_trade_date.unwrap_or_else(|| now.date_naive());
+            let positions = self.positions();
+            let ref_price = self.effective_order_price(&order);
+            let required = span::required_order_capital(
+                &positions,
+                &instrument,
+                order.side,
+                order.quantity.value(),
+                ref_price.value(),
+                provider,
+                trade_date,
+            )?;
+            let reserved = self.working_order_reserved_capital(&positions, provider, trade_date);
+            let available = (self.free_cash() - reserved).max(Decimal::ZERO);
+            if required > available {
+                return Err(ExchangeError::InsufficientMargin {
+                    required,
+                    available,
+                });
             }
         }
 
@@ -353,6 +432,74 @@ impl PaperExchange {
         // Market / limit: match immediately (a non-marketable limit rests).
         self.match_order(&id, now)?;
         Ok(id)
+    }
+
+    fn effective_order_price(&self, order: &OrderRequest) -> Price {
+        if let Some(limit) = order.order_type.limit_price() {
+            return limit;
+        }
+        if let Some(trigger) = order.order_type.trigger_price() {
+            return trigger;
+        }
+        if let Some(last) = self.last_prices.get(&order.instrument).copied() {
+            return last;
+        }
+        if let Some(book) = self.books.get(&order.instrument) {
+            let (bid, ask) = book.get_spread();
+            match order.side {
+                OrderSide::Buy => {
+                    if let Some(p) = ask {
+                        return p;
+                    }
+                }
+                OrderSide::Sell => {
+                    if let Some(p) = bid {
+                        return p;
+                    }
+                }
+            }
+        }
+        if let Some(ids) = self.by_instrument.get(&order.instrument) {
+            let contra = ids
+                .iter()
+                .filter_map(|id| self.orders.get(id))
+                .filter(|o| o.side != order.side && o.is_resting())
+                .filter_map(|o| o.order_type.limit_price())
+                .next();
+            if let Some(p) = contra {
+                return p;
+            }
+        }
+        Price::ZERO
+    }
+
+    fn working_order_reserved_capital(
+        &self,
+        positions: &HashMap<InstrumentId, Decimal>,
+        provider: &dyn SpanMarginProvider,
+        trade_date: NaiveDate,
+    ) -> Decimal {
+        let mut total = Decimal::ZERO;
+        for w in self.orders.values().filter(|o| o.is_active()) {
+            let price = w
+                .order_type
+                .limit_price()
+                .or_else(|| w.order_type.trigger_price())
+                .or_else(|| self.last_prices.get(&w.instrument).copied())
+                .unwrap_or(Price::ZERO);
+            if let Ok(req) = span::required_order_capital(
+                positions,
+                &w.instrument,
+                w.side,
+                w.remaining_qty.value(),
+                price.value(),
+                provider,
+                trade_date,
+            ) {
+                total += req;
+            }
+        }
+        total
     }
 
     /// Submit a Day order with an explicit good-till date. The order is
@@ -645,7 +792,7 @@ impl PaperExchange {
             .collect()
     }
 
-    /// Current free cash balance (INR).
+    /// Current cash balance (INR).
     pub fn cash(&self) -> Decimal {
         self.account.cash.amount()
     }
@@ -686,14 +833,6 @@ impl PaperExchange {
     // ------------------------------------------------------------------
 
     /// Deterministic price-time priority matching for `order_id`.
-    ///
-    /// 1. Match against contra resting participants (better price first;
-    ///    within a price, `by_instrument` arrival order). The aggressor
-    ///    receives price improvement: fills at the participant's resting price.
-    /// 2. Match the remainder against feed-book depth (market or limit,
-    ///    participation-capped), applying adverse-fill slippage when configured.
-    /// 3. IOC remainder → cancel; otherwise rest (`PartiallyFilled` once
-    ///    partially filled, else `Working`).
     fn match_order(&mut self, order_id: &str, now: DateTime<Utc>) -> Result<(), ExchangeError> {
         let (instrument, side, tif, limit) = match self.orders.get(order_id) {
             Some(o) => (
@@ -704,8 +843,6 @@ impl PaperExchange {
             ),
             None => return Ok(()),
         };
-        // Armed stops (`New`) and terminal orders never match; `StopTriggered`
-        // orders (just breached) match as their converted Market/Limit type.
         let state = match self.orders.get(order_id) {
             Some(o) => o.state,
             None => return Ok(()),
@@ -884,9 +1021,6 @@ impl PaperExchange {
         Ok(())
     }
 
-    /// Apply a single price-improved fill of `take` at `price` between the
-    /// aggressor and a resting participant: cash, positions, order state,
-    /// fills, and events for both sides.
     fn apply_participant_fill(
         &mut self,
         aggressor_id: &str,
@@ -927,9 +1061,6 @@ impl PaperExchange {
         Ok(())
     }
 
-    /// Update one order's fill state (VWAP avg price, filled/remaining qty),
-    /// record the fill report, emit the Fill/PartialFill event, and drop the
-    /// order from the working list when filled.
     fn update_order_fill(
         &mut self,
         order_id: &str,
@@ -1003,7 +1134,6 @@ impl PaperExchange {
         }
     }
 
-    /// Cancel whatever remains of an order (IOC remainder, GTD expiry).
     fn cancel_remaining(&mut self, order_id: &str, now: DateTime<Utc>) {
         if let Some(working) = self.orders.get_mut(order_id) {
             working.state = OrderState::Cancelled;
@@ -1015,8 +1145,6 @@ impl PaperExchange {
         self.remove_from_by_instrument(order_id);
     }
 
-    /// Arm a stop order into execution mode once its trigger is breached:
-    /// emit `StopTriggered` and convert StopLoss → Market, StopLimit → Limit.
     fn trigger_stop(&mut self, order_id: &str, now: DateTime<Utc>) {
         if let Some(working) = self.orders.get_mut(order_id) {
             working.state = OrderState::StopTriggered;
@@ -1032,8 +1160,6 @@ impl PaperExchange {
         });
     }
 
-    /// Apply a cash + position update for one side of a fill via the
-    /// canonical ledger account.
     fn apply_account(
         &mut self,
         instrument: &InstrumentId,
@@ -1046,11 +1172,17 @@ impl PaperExchange {
         self.account
             .apply_order_fill(instrument, side, qty, price, Money::inr(fee), now)
             .map(|_| ())
-            .map_err(|e: AccountFillError| ExchangeError::Invalid(e.to_string()))
+            .map_err(|e: AccountFillError| ExchangeError::Invalid(e.to_string()))?;
+
+        if let Some(provider) = self.span_provider.as_deref() {
+            let trade_date = self.span_trade_date.unwrap_or_else(|| now.date_naive());
+            let positions = self.positions();
+            self.used_margin =
+                span::compute_portfolio_blocked_margin(&positions, provider, trade_date)?;
+        }
+        Ok(())
     }
 
-    /// Returns `true` when `instrument` has a working/partially-filled contra
-    /// resting participant for `side` (used for market-order liquidity checks).
     fn has_contra_participant(&self, instrument: &InstrumentId, side: OrderSide) -> bool {
         self.by_instrument
             .get(instrument)
@@ -1066,7 +1198,6 @@ impl PaperExchange {
             .unwrap_or(false)
     }
 
-    /// Drop an order id from its instrument's working list (if present).
     fn remove_from_by_instrument(&mut self, order_id: &str) {
         let instrument = self.orders.get(order_id).map(|o| o.instrument.clone());
         if let Some(instrument) = instrument

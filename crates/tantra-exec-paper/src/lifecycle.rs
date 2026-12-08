@@ -2,6 +2,7 @@
 //! immutable event stream, and error taxonomy.
 
 use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
 use uuid::Uuid;
 
 use tantra_core::{FillReport, InstrumentId, OrderSide, OrderType, Price, Quantity, TimeInForce};
@@ -132,4 +133,10 @@ pub enum ExchangeError {
     /// The operation is not permitted on a terminal-state order.
     #[error("order in terminal state: {0}")]
     Terminal(String),
+    /// Required cash / SPAN margin exceeds free cash available.
+    #[error("insufficient free cash/margin: required {required}, available {available}")]
+    InsufficientMargin {
+        required: Decimal,
+        available: Decimal,
+    },
 }

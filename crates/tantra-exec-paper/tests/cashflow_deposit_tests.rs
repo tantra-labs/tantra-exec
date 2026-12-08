@@ -108,7 +108,7 @@ async fn executor_deposit_and_margin_estimate() {
         .estimate_basket_margin(&[order(OrderSide::Sell, OrderType::Limit(price))])
         .await
         .unwrap_err();
-    assert!(matches!(&err, BrokerError::InvalidRequest(m) if m.contains("0014")));
+    assert!(matches!(&err, BrokerError::InvalidRequest(m) if m.contains("no SPAN")));
 
     let err = exec
         .estimate_basket_margin(&[order(OrderSide::Buy, OrderType::Market)])

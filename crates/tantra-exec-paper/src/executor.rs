@@ -11,10 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rust_decimal::Decimal;
 
 use tantra_core::{
-    Bar, Money, OrderAck, OrderRequest, OrderSide, OrderStatus, OrderType, Price, Quantity, Tick,
+    Bar, Money, OrderAck, OrderRequest, OrderStatus, OrderType, Price, Quantity, Tick,
 };
 use tantra_exec_core::{
     BasketMarginEstimate, BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition,
@@ -23,6 +22,7 @@ use tantra_exec_core::{
 
 use crate::lifecycle::OrderState;
 use crate::paper::PaperExchange;
+use crate::span::BasketMarginLeg;
 
 /// Thread-safe wrapper around a [`PaperExchange`] implementing the canonical
 /// [`BrokerExecutor`] trait.
@@ -225,9 +225,9 @@ impl BrokerExecutor for PaperExchangeExecutor {
         let exchange = self.exchange.lock().unwrap();
         let mut positions = Vec::new();
         for (instrument, qty) in &exchange.positions() {
-            let side = if *qty > Decimal::ZERO {
+            let side = if *qty > rust_decimal::Decimal::ZERO {
                 PositionSide::Long
-            } else if *qty < Decimal::ZERO {
+            } else if *qty < rust_decimal::Decimal::ZERO {
                 PositionSide::Short
             } else {
                 PositionSide::Flat
@@ -249,9 +249,9 @@ impl BrokerExecutor for PaperExchangeExecutor {
     async fn fetch_margins(&self) -> Result<BrokerMargins, BrokerError> {
         let exchange = self.exchange.lock().unwrap();
         Ok(BrokerMargins {
-            available_cash: Money::inr(exchange.cash()),
-            used_margin: Money::inr(Decimal::ZERO),
-            collateral: Money::inr(Decimal::ZERO),
+            available_cash: Money::inr(exchange.free_cash()),
+            used_margin: Money::inr(exchange.used_margin()),
+            collateral: Money::inr(rust_decimal::Decimal::ZERO),
         })
     }
 
@@ -260,9 +260,7 @@ impl BrokerExecutor for PaperExchangeExecutor {
         orders: &[OrderRequest],
     ) -> Result<BasketMarginEstimate, BrokerError> {
         let exchange = self.exchange.lock().map_err(poisoned)?;
-        let mut positions = exchange.positions();
-        let mut per_leg = Vec::with_capacity(orders.len());
-        let mut total = Decimal::ZERO;
+        let mut legs = Vec::with_capacity(orders.len());
         for order in orders {
             let price = match &order.order_type {
                 OrderType::Limit(p) | OrderType::StopLoss(p) => *p,
@@ -278,29 +276,22 @@ impl BrokerExecutor for PaperExchangeExecutor {
                         ))
                     })?,
             };
-            let qty = order.quantity.value();
-            let position = positions.entry(order.instrument.clone()).or_default();
-            let margin = match order.side {
-                OrderSide::Buy => {
-                    *position += qty;
-                    price.value() * qty
-                }
-                OrderSide::Sell => {
-                    // stand-in for tantra-exec/docs/gaps/0014-paper-span-margin-model.md
-                    if *position < qty {
-                        return Err(BrokerError::InvalidRequest(format!(
-                            "short-opening sell on {}: paper exchange has no SPAN margin model (tantra-exec gap 0014)",
-                            order.instrument
-                        )));
-                    }
-                    *position -= qty;
-                    Decimal::ZERO
-                }
-            };
-            total += margin;
-            per_leg.push(Money::inr(margin));
+            legs.push(BasketMarginLeg {
+                instrument: &order.instrument,
+                side: order.side,
+                quantity: order.quantity.value(),
+                price: price.value(),
+            });
         }
-        BasketMarginEstimate::try_new(Money::inr(total), Money::inr(total), per_leg)
+        let breakdown = exchange
+            .estimate_basket_margin(&legs)
+            .map_err(|e| BrokerError::InvalidRequest(e.to_string()))?;
+        let per_leg = breakdown.per_leg.into_iter().map(Money::inr).collect();
+        BasketMarginEstimate::try_new(
+            Money::inr(breakdown.initial_margin),
+            Money::inr(breakdown.final_margin),
+            per_leg,
+        )
     }
 
     async fn get_order_status(&self, order_id: &str) -> Result<OrderStatus, BrokerError> {
