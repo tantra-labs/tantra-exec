@@ -2,11 +2,10 @@
 //! `submit_bracket` / `modify_stop` behavior and the native-vs-emulated
 //! bracket capability matrix.
 
-use tantra_core::{
-    Exchange, InstrumentId, OrderRequest, OrderSide, OrderType, PlannedTarget, Price, Quantity,
-};
+use tantra_core::{Exchange, InstrumentId, OrderRequest, OrderSide, OrderType, Price, Quantity};
 use tantra_exec_core::bracket::{BracketCapabilities, BracketOrderSpec, stop_client_order_id};
 use tantra_exec_core::{BrokerError, BrokerExecutor, MockBrokerExecutor};
+use tantra_research::PlannedTarget;
 
 fn inst() -> InstrumentId {
     InstrumentId::try_new(Exchange::Nse, "NIFTY").unwrap()

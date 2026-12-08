@@ -21,6 +21,7 @@ repository = "https://github.com/tantra-labs/tantra-exec"
 [workspace.dependencies]
 # Canonical tantra-labs dependencies (Tier 0 shared kernel + Tier 1A risk gate).
 tantra-core = { path = "../tantra-core" }
+tantra-research = { path = "../tantra-core/crates/tantra-research" }
 tantra-risk = { path = "../tantra-risk" }
 tantra-ledger = { path = "../tantra-ledger/crates/tantra-ledger" }
 

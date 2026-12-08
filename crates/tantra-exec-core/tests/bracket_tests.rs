@@ -5,13 +5,11 @@
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
-use tantra_core::{
-    Exchange, InstrumentId, OrderRequest, OrderSide, OrderType, PlannedTarget, Price, Quantity,
-    TrailRule,
-};
+use tantra_core::{Exchange, InstrumentId, OrderRequest, OrderSide, OrderType, Price, Quantity};
 use tantra_exec_core::bracket::{
     BracketError, BracketEvent, BracketOrderSpec, BracketTracker, stop_client_order_id,
 };
+use tantra_research::{PlannedTarget, TrailRule};
 
 /// Fixed injected timestamps keep the golden vector byte-deterministic.
 fn at(secs: i64) -> DateTime<Utc> {

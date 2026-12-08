@@ -20,7 +20,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use tantra_core::{OrderRequest, OrderSide, OrderType, PlannedTarget, Price, Quantity, TrailRule};
+use tantra_core::{OrderRequest, OrderSide, OrderType, Price, Quantity};
+use tantra_research::{PlannedTarget, TrailRule};
 
 /// Deterministic client order id for a bracket's stop leg.
 ///
