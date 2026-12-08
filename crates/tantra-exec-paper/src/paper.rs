@@ -670,11 +670,13 @@ impl PaperExchange {
     }
 
     /// Last known price for an instrument (crate-internal read for the executor).
+    #[cfg(feature = "broker-adapter")]
     pub(crate) fn last_price(&self, instrument: &InstrumentId) -> Option<Price> {
         self.last_prices.get(instrument).copied()
     }
 
     /// Iterate every tracked order (crate-internal read for the executor).
+    #[cfg(feature = "broker-adapter")]
     pub(crate) fn working_orders(&self) -> impl Iterator<Item = (&String, &WorkingOrder)> {
         self.orders.iter()
     }

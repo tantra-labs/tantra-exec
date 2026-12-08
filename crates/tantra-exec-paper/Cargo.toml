@@ -13,7 +13,7 @@ name = "tantra_exec_paper"
 [dependencies]
 # Canonical tantra-labs shared kernel + risk gate (Decimal-only domain types).
 tantra-core.workspace = true
-tantra-exec-core.workspace = true
+tantra-exec-core = { workspace = true, optional = true }
 tantra-risk.workspace = true
 tantra-ledger.workspace = true
 # Exact decimal arithmetic; `rust_decimal_macros` supplies the `dec!` literal
@@ -24,12 +24,17 @@ chrono.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 uuid.workspace = true
-async-trait.workspace = true
+async-trait = { workspace = true, optional = true }
+
+[features]
+default = []
+# Async `BrokerExecutor` adapter + sync `SimExecutionPort` impl (pulls tantra-exec-core).
+broker-adapter = ["dep:tantra-exec-core", "dep:async-trait"]
 
 # WASM (E8) support: `wasm32-unknown-unknown` requires the `wasm_js`/`js`
 # RNG backends for the getrandom crates pulled in transitively by `uuid`
-# (v4) and `rand_core 0.6`/`ahash` (via `tantra-exec-core`). Feature
-# unification enables them for the whole check graph; there is no effect on
+# (v4) and, with `broker-adapter`, `rand_core 0.6`/`ahash` (via
+# `tantra-exec-core`). Feature unification enables them for the whole check graph; there is no effect on
 # native targets.
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
@@ -45,3 +50,15 @@ tokio = { workspace = true }
 # pins the golden decimals (`rust_decimal_macros`).
 serde_json = { workspace = true }
 rust_decimal_macros = { workspace = true }
+
+[[test]]
+name = "executor_tests"
+required-features = ["broker-adapter"]
+
+[[test]]
+name = "sim_port_tests"
+required-features = ["broker-adapter"]
+
+[[test]]
+name = "cashflow_deposit_tests"
+required-features = ["broker-adapter"]

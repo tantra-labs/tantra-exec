@@ -18,7 +18,8 @@
 //! - [`slippage`] — ported volatility/adverse-fill slippage models
 //! - [`lifecycle`] — order state machine, event stream, error taxonomy
 //! - [`paper`] — the [`PaperExchange`] aggregate (account + books + matching)
-//! - [`executor`] — [`PaperExchangeExecutor`] (`BrokerExecutor` impl + sync port)
+//! - [`executor`] — [`PaperExchangeExecutor`] (`BrokerExecutor` impl + sync port;
+//!   requires the `broker-adapter` feature)
 //!
 //! # Determinism
 //! Feeding the same tape (orders, prices, timestamps, seeds) into two fresh
@@ -26,6 +27,7 @@
 //! (E7 golden-replay property).
 
 pub mod book;
+#[cfg(feature = "broker-adapter")]
 pub mod executor;
 pub mod latency;
 pub mod lifecycle;
@@ -34,6 +36,7 @@ pub mod paper;
 pub mod slippage;
 
 pub use book::{OrderBook, OrderBookLevel, OrderBookSide};
+#[cfg(feature = "broker-adapter")]
 pub use executor::PaperExchangeExecutor;
 pub use latency::{MisSquareOffLatency, NetworkLatency, SeededRng};
 pub use lifecycle::{ExchangeError, ExchangeEvent, OrderState, WorkingOrder};
