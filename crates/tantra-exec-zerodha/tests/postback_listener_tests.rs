@@ -129,6 +129,22 @@ async fn webhook_delivers_fill_and_forgeries_get_rejected() {
         .expect("post");
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
+    // Unknown route → 404; wrong method → 405.
+    let res = client
+        .post(format!("{base}/unknown"))
+        .body("{}")
+        .send()
+        .await
+        .expect("unknown route");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    let res = client
+        .get(format!("{base}/postback"))
+        .send()
+        .await
+        .expect("wrong method");
+    assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+
     // Health route serves.
     let res = client
         .get(format!("{base}/health"))

@@ -5,7 +5,7 @@
 //!   [`rust_decimal::Decimal`] decoding of broker JSON (exchange floats never
 //!   reach the domain layer; serde_json's shortest round-trip text keeps
 //!   rupee/paise values exact).
-//! - Postback checksum/decoding (always built); the axum webhook listener
+//! - Postback checksum/decoding (always built); the bounded Tokio HTTP webhook listener
 //!   `PostbackListener` requires the `postback-listener` feature.
 //! - Kite Ticker order-update stream: [`ticker`].
 //!

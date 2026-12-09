@@ -1,8 +1,8 @@
-//! The Zerodha adapter must not pull server or upper-tier crates into its
-//! default dependency set.
+//! The Zerodha adapter must never pull server or upper-tier crates into its
+//! dependencies (plan 0026 Phase 0.4).
 
 #[test]
-fn default_dependencies_have_no_server_crates() {
+fn dependencies_have_no_server_or_upper_tier_crates() {
     let manifest = include_str!("../Cargo.toml");
     let mut in_deps = false;
     for line in manifest.lines() {
@@ -11,7 +11,7 @@ fn default_dependencies_have_no_server_crates() {
             in_deps = t == "[dependencies]";
             continue;
         }
-        if !in_deps {
+        if !in_deps || t.is_empty() || t.starts_with('#') {
             continue;
         }
         for banned in [
@@ -24,12 +24,7 @@ fn default_dependencies_have_no_server_crates() {
             let is_dep = t.strip_prefix(banned).is_some_and(|r| {
                 r.trim_start().starts_with('=') || r.starts_with('.') || r.starts_with('-')
             });
-            if is_dep {
-                assert!(
-                    t.contains("optional = true"),
-                    "non-optional `{banned}` in [dependencies]: {t}"
-                );
-            }
+            assert!(!is_dep, "banned `{banned}` in [dependencies]: {t}");
         }
     }
 }
