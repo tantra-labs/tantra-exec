@@ -5,7 +5,7 @@
 //! golden tape — byte-identical across the backtest E9 suite
 //! (`tantra-runtime-backtest/tests/paper_parity_tests.rs`), this engine
 //! (`tantra-exec-paper`), the Python wheel (`tantra-ffi`), and WASM
-//! (`tantra-ui-api-wasm`). Replaying the tape through a fresh `PaperExchange`
+//! (`tantra-ui-wasm`). Replaying the tape through a fresh `PaperExchange`
 //! must reproduce exactly the 4 golden fills, the order lifecycle states, the
 //! zero-fee cash round trip, and the 7-event stream — deterministically on
 //! replay.
