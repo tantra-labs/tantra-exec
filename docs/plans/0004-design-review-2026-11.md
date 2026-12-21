@@ -1,7 +1,7 @@
 # 0004 — tantra-exec design review (2026-11): idempotent submission, durable order state, secrets & audit integrity
 
 **Status**: Phases A & B Implemented (`73e64a4`, `03d2006`, `2b30b2b`, `1066e57`); Phase C architectural refactors (R1–R6) deferred to Plan `0026` / Wave 3+
-**Scope**: `tantra-exec` · **Umbrella**: root `docs/plans/0021-workspace-design-review-2026-11.md`
+**Scope**: `tantra-exec` · **Umbrella**: root plan 0027 (which replaced 0021)
 
 ## 0. Executive Summary & Objective
 
