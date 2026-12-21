@@ -11,6 +11,7 @@ Per workspace rule `.agents/rules/gap-tracking.md`:
 | # | Title | Area |
 |---|---|---|
 | [0018](0018-paper-crate-dependency-trim.md) | `tantra-exec-paper` still depends on `tantra-risk`, `tantra-ledger`, `tantra-research`; evaluate removing the ledger edge (plan 0026 Ph1.4, low) | `crates/tantra-exec-paper` |
+| [0019](0019-reconciled-fill-detail.md) | Fills recovered from the order book lack fee and algo id, and their price is derived from a rounded average (medium) | `crates/tantra-exec-core` (`reconcile.rs`) |
 
 ## Closed Gaps
 
