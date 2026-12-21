@@ -52,11 +52,14 @@ async fn terminal_event_evicts_ownership() {
         .await
         .unwrap();
     assert_eq!(router.tracked_orders(), 1);
+    assert!(router.owns_order(&routed.ack.order_id));
+    assert!(!router.owns_order("someone-elses"));
     router.observe_event(&BrokerExecutionEvent::OrderCancelled {
         order_id: routed.ack.order_id.clone(),
         reason: None,
     });
     assert_eq!(router.tracked_orders(), 0);
+    assert!(!router.owns_order(&routed.ack.order_id));
     let err = router
         .route_cancel(&routed.ack.order_id, Utc::now())
         .await

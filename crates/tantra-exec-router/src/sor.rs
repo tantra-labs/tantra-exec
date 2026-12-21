@@ -261,6 +261,14 @@ impl ResilientRouter {
         true
     }
 
+    /// Whether a live order with this broker order id is owned by an account of this router.
+    pub fn owns_order(&self, order_id: &str) -> bool {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(order_id)
+    }
+
     /// Number of orders currently owned.
     pub fn tracked_orders(&self) -> usize {
         self.ownership
