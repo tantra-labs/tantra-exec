@@ -279,6 +279,9 @@ impl<V: Clone> BoundedIndex<V> {
     }
 }
 
+/// Longest wait for the broker's order book and positions when checking an exit.
+const EXIT_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Orders placed through the gate: `order_id -> (instrument, algo_id)`.
 type RestingOrders = BoundedIndex<(InstrumentId, String)>;
 /// Brackets submitted through the gate: `bracket_id -> (entry side, current stop)`.
@@ -295,6 +298,10 @@ pub struct RiskGatedExecutor<E: BrokerExecutor> {
     risk_engine: tantra_risk::SharedRiskEngine,
     resting: std::sync::Mutex<RestingOrders>,
     brackets: std::sync::Mutex<GatedBrackets>,
+    /// Held by every placement until the broker answered, so an exit's position check never
+    /// misses an order still on its way to the broker, and two exits never close the same
+    /// quantity.
+    exits: Mutex<()>,
 }
 
 impl<E: BrokerExecutor> RiskGatedExecutor<E> {
@@ -305,6 +312,7 @@ impl<E: BrokerExecutor> RiskGatedExecutor<E> {
             risk_engine,
             resting: std::sync::Mutex::new(RestingOrders::default()),
             brackets: std::sync::Mutex::new(GatedBrackets::default()),
+            exits: Mutex::new(()),
         }
     }
 
@@ -331,12 +339,40 @@ impl<E: BrokerExecutor> RiskGatedExecutor<E> {
     /// The order is synchronously evaluated against SEBI OTR limits, circuit price bands,
     /// max notional, daily loss, and platform kill switches. If the risk engine refuses
     /// the order, it is rejected immediately without touching the broker network.
+    ///
+    /// After the daily-loss limit halted trading, an order that only closes what the broker
+    /// reports as held (less same-side orders still working) passes through
+    /// [`tantra_risk::RiskEngine::check_order_reducing`]; only that refusal path reads the
+    /// broker. An order carries no product, so an instrument held in more than one product
+    /// cannot be closed this way. Placements are serialised.
     pub async fn place_order(&self, req: OrderRequest) -> Result<OrderAck, BrokerError> {
+        let _placing = self.exits.lock().await;
         let now = Utc::now();
 
         // 1. Mandatory Pre-Trade Risk Gate Evaluation
-        self.risk_engine
-            .with(|engine| engine.check_order(&req, now).map_err(BrokerError::from))?;
+        let first = self
+            .risk_engine
+            .with(|engine| engine.check_order(&req, now).map_err(Box::new));
+        if let Err(refusal) = first {
+            if !matches!(
+                *refusal,
+                tantra_risk::RiskRefusal::DailyLossExceeded { .. }
+                    | tantra_risk::RiskRefusal::GlobalHalted { .. }
+                    | tantra_risk::RiskRefusal::AlgoHalted { .. }
+            ) {
+                return Err(BrokerError::from(*refusal));
+            }
+            match tokio::time::timeout(EXIT_CHECK_TIMEOUT, self.closable(&req)).await {
+                Ok(Ok(room)) if req.quantity.as_decimal() <= room => {
+                    self.risk_engine.with(|engine| {
+                        engine
+                            .check_order_reducing(&req, now)
+                            .map_err(BrokerError::from)
+                    })?;
+                }
+                _ => return Err(BrokerError::from(*refusal)),
+            }
+        }
 
         let instrument = req.instrument.clone();
         let algo_id = req.algo_id.to_string();
@@ -349,6 +385,48 @@ impl<E: BrokerExecutor> RiskGatedExecutor<E> {
                 .insert(ack.order_id.clone(), (instrument, algo_id));
         }
         Ok(ack)
+    }
+
+    /// The quantity `order` may close at the broker now: the position on the side it closes,
+    /// less the unfilled rest of same-side working orders; never below zero. Zero when the
+    /// instrument is held in more than one product. The order book is read first, so an exit
+    /// filling between the reads errs on the safe side.
+    async fn closable(&self, order: &OrderRequest) -> Result<Decimal, BrokerError> {
+        let working: Decimal = self
+            .inner
+            .fetch_order_book()
+            .await?
+            .iter()
+            .filter(|o| {
+                o.instrument == order.instrument && o.side == order.side && !o.status.is_terminal()
+            })
+            .map(|o| (o.quantity.as_decimal() - o.filled_quantity.as_decimal()).max(Decimal::ZERO))
+            .sum();
+        let positions: Vec<BrokerPosition> = self
+            .inner
+            .fetch_positions()
+            .await?
+            .into_iter()
+            .filter(|p| {
+                p.instrument == order.instrument && p.side != crate::types::PositionSide::Flat
+            })
+            .collect();
+        if positions.iter().any(|p| p.product != positions[0].product) {
+            return Ok(Decimal::ZERO);
+        }
+        let net: Decimal = positions
+            .iter()
+            .map(|p| match p.side {
+                crate::types::PositionSide::Long => p.quantity.as_decimal(),
+                crate::types::PositionSide::Short => -p.quantity.as_decimal(),
+                crate::types::PositionSide::Flat => Decimal::ZERO,
+            })
+            .sum();
+        let held = match order.side {
+            OrderSide::Sell => net,
+            OrderSide::Buy => -net,
+        };
+        Ok((held - working).max(Decimal::ZERO))
     }
 
     /// Cancel an order and record cancellation in the risk engine for OTR tracking.
