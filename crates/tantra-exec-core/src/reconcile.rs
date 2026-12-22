@@ -116,6 +116,8 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
             .map(|p| p.value() * filled_d)
             .unwrap_or(Decimal::ZERO);
         self.inner.seed_cumulative_fill(&order_id, filled);
+        // Keep an algo id seeded before this call (`seed_algo_id`).
+        let algo_id = self.known.get(&order_id).and_then(|k| k.algo_id.clone());
         self.known.insert(
             order_id,
             KnownOrder {
@@ -123,7 +125,7 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
                 filled: filled_d,
                 notional,
                 notional_trusted: true,
-                algo_id: None,
+                algo_id,
             },
         );
     }
@@ -176,8 +178,13 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
         let before = self.pending.len();
         let listed: HashSet<String> = book.iter().map(|s| s.order_id.clone()).collect();
         for snap in book {
-            let trades = self.trades_for(&snap).await;
-            self.reconcile_one(snap, trades);
+            // Only our own orders are worth a trade-book read (rate budget).
+            let client = self.resolve_client(&snap);
+            let trades = match client {
+                Some(_) => self.trades_for(&snap).await,
+                None => None,
+            };
+            self.reconcile_one(snap, client, trades);
         }
         // Terminal orders the broker no longer lists cannot be re-diffed.
         self.known
@@ -223,12 +230,20 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
         if sum != total || trades.iter().any(|t| t.quantity.value().is_zero()) {
             return None;
         }
-        trades.sort_by_key(|t| t.timestamp);
+        trades.sort_by(|a, b| {
+            a.timestamp
+                .cmp(&b.timestamp)
+                .then_with(|| a.trade_id.cmp(&b.trade_id))
+        });
         Some(trades)
     }
 
-    fn reconcile_one(&mut self, snap: OrderSnapshot, trades: Option<Vec<BrokerTrade>>) {
-        let client = self.resolve_client(&snap);
+    fn reconcile_one(
+        &mut self,
+        snap: OrderSnapshot,
+        client: Option<Uuid>,
+        trades: Option<Vec<BrokerTrade>>,
+    ) {
         let key = self.key(&snap.order_id);
         if let Some(id) = client
             && let Err(err) = self.store.record(&key, id)

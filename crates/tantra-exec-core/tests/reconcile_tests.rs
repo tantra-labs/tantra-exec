@@ -20,6 +20,7 @@ struct FakeExecutor {
     books: Mutex<VecDeque<Vec<OrderSnapshot>>>,
     last: Mutex<Vec<OrderSnapshot>>,
     trades: Mutex<HashMap<String, Vec<BrokerTrade>>>,
+    trade_calls: Mutex<Vec<String>>,
 }
 
 impl FakeExecutor {
@@ -28,6 +29,7 @@ impl FakeExecutor {
             books: Mutex::new(books.into()),
             last: Mutex::new(Vec::new()),
             trades: Mutex::new(HashMap::new()),
+            trade_calls: Mutex::new(Vec::new()),
         })
     }
     fn script_trades(&self, order_id: &str, trades: Vec<BrokerTrade>) {
@@ -61,6 +63,7 @@ impl BrokerExecutor for FakeExecutor {
         Ok(last.clone())
     }
     async fn fetch_trades(&self, order_id: &str) -> Result<Vec<BrokerTrade>, BrokerError> {
+        self.trade_calls.lock().unwrap().push(order_id.into());
         self.trades
             .lock()
             .unwrap()
@@ -796,4 +799,67 @@ async fn unknown_order_is_reported_once_per_change() {
     assert!(!seeds.lock().unwrap().is_empty());
     assert_eq!(rs.reconcile().await.unwrap(), 0);
     assert_eq!(rs.reconcile().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn seed_known_after_seed_algo_id_keeps_the_algo_id() {
+    let cid = Uuid::new_v4();
+    let (mut rs, _e, _s, _) = mk(vec![vec![snap(
+        "A3",
+        Some(cid),
+        10,
+        Some("10"),
+        OrderStatus::PartiallyFilled,
+    )]]);
+    rs.seed_algo_id("A3", AlgoId::new("ALGO-SEED"));
+    rs.seed_known(
+        "A3",
+        OrderStatus::PartiallyFilled,
+        Quantity::from_u64(4),
+        Some(Price::from_rupees("10").unwrap()),
+    );
+    let (_, f) = next_fill(&mut rs).await;
+    assert_eq!(f.algo_id.as_str(), "ALGO-SEED");
+    assert_eq!(f.quantity.value(), dec(6));
+}
+
+#[tokio::test]
+async fn unknown_order_does_not_read_the_trade_book() {
+    let (mut rs, exec, _s, _) = mk(vec![vec![snap(
+        "U2",
+        None,
+        5,
+        Some("10"),
+        OrderStatus::Filled,
+    )]]);
+    exec.script_trades("U2", vec![trade("a", "U2", 5, "10", 0)]);
+    assert_eq!(rs.reconcile().await.unwrap(), 1);
+    assert!(exec.trade_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn trades_with_the_same_time_are_ordered_by_trade_id() {
+    let cid = Uuid::new_v4();
+    let (mut rs, exec, _s, _) = mk(vec![vec![snap(
+        "E9",
+        Some(cid),
+        20,
+        Some("10.5"),
+        OrderStatus::Filled,
+    )]]);
+    rs.seed_known(
+        "E9",
+        OrderStatus::PartiallyFilled,
+        Quantity::from_u64(10),
+        Some(Price::from_rupees("10").unwrap()),
+    );
+    // Same time, listed out of id order: "a" covers the known 10, "b" is new.
+    exec.script_trades(
+        "E9",
+        vec![trade("b", "E9", 10, "11", 0), trade("a", "E9", 10, "10", 0)],
+    );
+    let (src, f) = next_fill(&mut rs).await;
+    assert_eq!(src, EventSource::Reconciled);
+    assert_eq!(f.price.value(), dec(11));
+    assert_eq!(f.fill_id, "E9:20");
 }
