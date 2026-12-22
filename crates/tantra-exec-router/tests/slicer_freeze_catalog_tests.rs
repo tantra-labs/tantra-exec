@@ -211,9 +211,7 @@ fn slicer_reads_and_follows_shared_risk_engine_freeze_limits_dynamically() {
 
     // Dynamically tighten freeze in SharedRiskEngine (SEBI revision) with zero slicer reconfiguration.
     engine.with(|e| {
-        e.limits
-            .freeze_limits
-            .insert(nifty_canonical, Quantity::from_u64(900));
+        e.set_freeze_limit(nifty_canonical, Quantity::from_u64(900));
     });
 
     let plan_after = slicer.plan(&parent).unwrap();

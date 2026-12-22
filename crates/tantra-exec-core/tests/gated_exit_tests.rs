@@ -44,8 +44,14 @@ fn halted(
     let engine = SharedRiskEngine::new(RiskEngine::default());
     let now = chrono::Utc::now();
     engine.with(|e| {
-        e.register_algo(ALGO);
-        e.limits.max_daily_loss = Some(Decimal::from(100));
+        e.register_algo_by(
+            &tantra_risk::OperatorId::service("test"),
+            ALGO,
+            chrono::Utc::now(),
+        );
+        let mut limits = e.limits().clone();
+        limits.max_daily_loss = Some(Decimal::from(100));
+        e.set_limits(limits);
         e.record_pnl(ALGO, Decimal::from(-100), now);
     });
     let broker = MockBrokerExecutor::accept_all().with_positions(positions);

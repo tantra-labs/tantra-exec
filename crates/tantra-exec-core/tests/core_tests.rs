@@ -43,7 +43,13 @@ fn uuid_v4() -> Uuid {
 async fn risk_gated_executor_blocks_rejected_orders() {
     let mock = MockBrokerExecutor::new(false);
     let risk_engine = SharedRiskEngine::new(RiskEngine::default());
-    risk_engine.with(|e| e.register_algo("algo-te-core-test"));
+    risk_engine.with(|e| {
+        e.register_algo_by(
+            &tantra_risk::OperatorId::service("test"),
+            "algo-te-core-test",
+            chrono::Utc::now(),
+        )
+    });
     let gated = RiskGatedExecutor::new(mock, risk_engine.clone());
 
     let valid_req = limit_req("TCS", 10, "3000.00");
@@ -79,7 +85,13 @@ async fn risk_gated_executor_blocks_rejected_orders() {
 async fn risk_gated_executor_composes_as_dyn_broker() {
     let mock = MockBrokerExecutor::accept_all();
     let risk_engine = SharedRiskEngine::new(RiskEngine::default());
-    risk_engine.with(|e| e.register_algo("algo-te-core-test"));
+    risk_engine.with(|e| {
+        e.register_algo_by(
+            &tantra_risk::OperatorId::service("test"),
+            "algo-te-core-test",
+            chrono::Utc::now(),
+        )
+    });
     let gated = RiskGatedExecutor::new(mock, risk_engine.clone());
 
     // Coerce the gated wrapper into a trait object and wrap it again in Arc:
@@ -688,7 +700,13 @@ async fn rate_limited_wrapper_prioritizes_cancellations() {
 
 fn gated_registered() -> (RiskGatedExecutor<MockBrokerExecutor>, SharedRiskEngine) {
     let engine = SharedRiskEngine::new(RiskEngine::default());
-    engine.with(|e| e.register_algo("algo-te-core-test"));
+    engine.with(|e| {
+        e.register_algo_by(
+            &tantra_risk::OperatorId::service("test"),
+            "algo-te-core-test",
+            chrono::Utc::now(),
+        )
+    });
     (
         RiskGatedExecutor::new(MockBrokerExecutor::accept_all(), engine.clone()),
         engine,
@@ -815,7 +833,13 @@ async fn bracket_entry_is_gated_for_unregistered_algo_and_halt() {
 #[tokio::test]
 async fn gates_built_from_one_shared_engine_share_halts() {
     let engine = SharedRiskEngine::new(RiskEngine::default());
-    engine.with(|e| e.register_algo("algo-te-core-test"));
+    engine.with(|e| {
+        e.register_algo_by(
+            &tantra_risk::OperatorId::service("test"),
+            "algo-te-core-test",
+            chrono::Utc::now(),
+        )
+    });
     let a = RiskGatedExecutor::new(MockBrokerExecutor::accept_all(), engine.clone());
     let b = RiskGatedExecutor::new(MockBrokerExecutor::accept_all(), engine.clone());
     assert!(a.risk_engine().same_engine(b.risk_engine()));
@@ -833,7 +857,13 @@ async fn gates_built_from_one_shared_engine_share_halts() {
 
 fn gated_with_native_brackets() -> (RiskGatedExecutor<MockBrokerExecutor>, SharedRiskEngine) {
     let engine = SharedRiskEngine::new(RiskEngine::default());
-    engine.with(|e| e.register_algo("algo-te-core-test"));
+    engine.with(|e| {
+        e.register_algo_by(
+            &tantra_risk::OperatorId::service("test"),
+            "algo-te-core-test",
+            chrono::Utc::now(),
+        )
+    });
     let caps = tantra_exec_core::BracketCapabilities {
         native_bo: true,
         ..tantra_exec_core::BracketCapabilities::none()
