@@ -24,6 +24,15 @@ Recovered fills feed the portfolio, tax lots and the audit trail like any other 
 
 **Verification**: `tests/` cases for a small missed fill on a large order, a price that arrives later, and the algo id; `make prod`.
 
+## Decisions (2026-12-22, root plan 0027 step 3)
+
+- **Port**: `BrokerTrade { trade_id, order_id, price: Price, quantity: Quantity, timestamp }` in `tantra-exec-core` `types.rs`, and `BrokerExecutor::fetch_trades(order_id)` with a default `Err(BrokerError::InvalidRequest(..))` like the other optional reads (never an empty list). `RateLimitedExecutor` forwards it on the read budget. Zerodha implements it (`GET /orders/{order_id}/trades`); Angel One, Upstox and paper keep the default.
+- **Exact fills**: `reconcile()` fetches the trades of each order whose filled quantity grew. When the trades add up exactly to the snapshot's filled quantity, one reconciled fill is emitted per trade beyond the known quantity (a trade across the boundary contributes only its excess), with the trade's price and time and fill id `{order_id}:{cumulative}` as today. Otherwise, or when the read fails, the derived fill is the fallback.
+- **Estimate marker**: the derived fill comes with a new `EventSource::ReconciledEstimate` (not a new field, so `SourcedEvent` literals elsewhere still build).
+- **Algo id**: `KnownOrder` keeps the order's algo id, learned from stream fills and from a new `ReconcilingStream::seed_algo_id(order_id, AlgoId)`; reconciled fills carry it. Broker tags hold only the client id, so they cannot supply it. The runtime must seed it after a restart: tracked in `tantra-runtime` (consumer gap).
+- **No fill, no advance**: after `MissingFillPrice` neither `known.filled` nor the inner stream's cumulative fill advances, so a later price (order book or stream) still yields the fill. `UnknownOrder` still advances, so an order placed outside this system is reported once per change, not on every reconnect.
+- **Fees** stay zero with no breakdown: broker trade books do not report charges; the journal books fees (`tantra-runtime` 0058).
+
 ## Related
 
 - `tantra-runtime` gaps 0053 (consumer), 0058 (fee legs in the journal).
