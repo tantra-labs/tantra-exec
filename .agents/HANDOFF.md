@@ -2,7 +2,11 @@
 
 **Status**: Gap 0005 closed 2026-12-02 (`686d92f`, `8ce565e`, `35334df`, `f1dffbd`); gap 0014
 (paper SPAN margin) and design-review gaps 0006–0012 open.
-**Date**: 2026-12-02 · Repo: `tantra-exec` · Branch: `main`
+**Date**: 2026-12-22 · Repo: `tantra-exec` · Branch: `main`
+
+## Latest: exits after the daily-loss halt (2026-12-22)
+
+- `3560a60` (`tantra-runtime` plan 0017 D): when the gate refuses for the daily-loss limit or its halt, `RiskGatedExecutor::place_order` reads the inner broker's order book, then its positions, and lets an order that only closes what is held through `check_order_reducing`. Placements are serialised; an instrument held in more than one product is not closed this way; broker reads are bounded to 2 s. `submit_bracket` still uses the plain check. Live execution does not use this wrapper today (`ExecutionActor::with_exec_stack` has no caller).
 
 ## Phase / Slice Status
 
