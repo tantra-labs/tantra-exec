@@ -51,9 +51,9 @@ use tantra_exec_core::BasketMarginEstimate;
 use tantra_exec_core::decimal::{format_fixed_exact, quantity_to_u32_exact};
 use tantra_exec_core::wire;
 use tantra_exec_core::{
-    BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition, DecodedOrderTag,
-    IcebergOrderExecutor, InstrumentSpec, OrderSnapshot, PositionSide, Product, ProductCodes,
-    RateLimitedBroker, ValidatedOrder,
+    BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition, BrokerTrade,
+    DecodedOrderTag, IcebergOrderExecutor, InstrumentSpec, OrderSnapshot, PositionSide, Product,
+    ProductCodes, RateLimitedBroker, ValidatedOrder,
 };
 
 /// Zerodha Kite Connect execution adapter.
@@ -682,6 +682,45 @@ impl BrokerExecutor for ZerodhaExecutor {
             .collect()
     }
 
+    async fn fetch_trades(&self, order_id: &str) -> Result<Vec<BrokerTrade>, BrokerError> {
+        let value = self.get_kite(&format!("/orders/{order_id}/trades")).await?;
+        let rows: Vec<KiteTrade> = Self::kite_data(value)?;
+        rows.into_iter()
+            .map(|t| {
+                let bad = |what: &str| {
+                    BrokerError::Transport(format!(
+                        "zerodha trade {} of order {order_id}: {what}",
+                        t.trade_id
+                    ))
+                };
+                let price = t
+                    .average_price
+                    .as_ref()
+                    .and_then(wire::price_from_json)
+                    .filter(|p| !p.value().is_zero())
+                    .ok_or_else(|| bad("missing or zero price"))?;
+                let quantity = t
+                    .quantity
+                    .as_ref()
+                    .and_then(wire::quantity_from_json)
+                    .ok_or_else(|| bad("missing or invalid quantity"))?;
+                let timestamp = t
+                    .fill_timestamp
+                    .as_deref()
+                    .or(t.exchange_timestamp.as_deref())
+                    .and_then(wire::parse_broker_ist_datetime)
+                    .ok_or_else(|| bad("missing or invalid fill time"))?;
+                Ok(BrokerTrade {
+                    trade_id: t.trade_id.clone(),
+                    order_id: t.order_id.clone().unwrap_or_else(|| order_id.to_string()),
+                    price,
+                    quantity,
+                    timestamp,
+                })
+            })
+            .collect()
+    }
+
     async fn fetch_positions(&self) -> Result<Vec<BrokerPosition>, BrokerError> {
         let value = self.get_kite("/portfolio/positions").await?;
         let data: KitePositions = Self::kite_data(value)?;
@@ -897,6 +936,21 @@ impl ZerodhaExecutor {
 #[derive(Debug, serde::Deserialize)]
 struct PlaceOrderData {
     order_id: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct KiteTrade {
+    trade_id: String,
+    #[serde(default)]
+    order_id: Option<String>,
+    #[serde(default)]
+    average_price: Option<Value>,
+    #[serde(default)]
+    quantity: Option<Value>,
+    #[serde(default)]
+    fill_timestamp: Option<String>,
+    #[serde(default)]
+    exchange_timestamp: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]

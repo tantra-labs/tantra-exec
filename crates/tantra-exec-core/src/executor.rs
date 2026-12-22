@@ -21,7 +21,7 @@ use crate::error::BrokerError;
 use crate::margin::BasketMarginEstimate;
 use crate::order_norm::ValidatedOrder;
 use crate::tag::OrderTag;
-use crate::types::{BrokerHealth, BrokerMargins, BrokerPosition, OrderSnapshot};
+use crate::types::{BrokerHealth, BrokerMargins, BrokerPosition, BrokerTrade, OrderSnapshot};
 use tantra_core::Product;
 
 /// Gateway contract for native iceberg legging: `display` must divide the
@@ -163,6 +163,14 @@ pub trait BrokerExecutor: Send + Sync {
         Ok(book
             .into_iter()
             .find(|snapshot| snapshot.matches_client_order_id(client_order_id)))
+    }
+
+    /// Fetch the broker's own executions (trades) of one order.
+    async fn fetch_trades(&self, order_id: &str) -> Result<Vec<BrokerTrade>, BrokerError> {
+        let _ = (self, order_id);
+        Err(BrokerError::InvalidRequest(
+            "fetch_trades is not implemented by this broker adapter".into(),
+        ))
     }
 
     /// Fetch current Demat and intraday positions.
@@ -507,6 +515,10 @@ impl<T: BrokerExecutor + ?Sized> BrokerExecutor for Arc<T> {
         (**self).find_by_client_order_id(client_order_id).await
     }
 
+    async fn fetch_trades(&self, order_id: &str) -> Result<Vec<BrokerTrade>, BrokerError> {
+        (**self).fetch_trades(order_id).await
+    }
+
     async fn fetch_positions(&self) -> Result<Vec<BrokerPosition>, BrokerError> {
         (**self).fetch_positions().await
     }
@@ -645,6 +657,10 @@ impl<E: BrokerExecutor> BrokerExecutor for RiskGatedExecutor<E> {
         client_order_id: Uuid,
     ) -> Result<Option<OrderSnapshot>, BrokerError> {
         self.inner.find_by_client_order_id(client_order_id).await
+    }
+
+    async fn fetch_trades(&self, order_id: &str) -> Result<Vec<BrokerTrade>, BrokerError> {
+        self.inner.fetch_trades(order_id).await
     }
 
     async fn fetch_positions(&self) -> Result<Vec<BrokerPosition>, BrokerError> {

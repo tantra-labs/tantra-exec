@@ -20,7 +20,7 @@ use crate::error::BrokerError;
 use crate::executor::BrokerExecutor;
 use crate::stream::{BrokerExecutionEvent, ExecutionStream, UnmatchedOrderUpdate, UnmatchedReason};
 use crate::tag::DecodedOrderTag;
-use crate::types::OrderSnapshot;
+use crate::types::{BrokerTrade, OrderSnapshot};
 
 /// Above this many tracked orders, terminal orders are evicted.
 const KNOWN_PRUNE_THRESHOLD: usize = 16_384;
@@ -31,8 +31,11 @@ const RECONCILED_NOTE: &str = "reconciled from order book";
 pub enum EventSource {
     /// Pushed live by the broker transport.
     Stream,
-    /// Synthesized from an order-book diff.
+    /// Synthesized from the broker's own trade book (exact price and time).
     Reconciled,
+    /// Derived from an order-book diff (average-price arithmetic); the price
+    /// is an estimate because the trade book was unavailable or inconsistent.
+    ReconciledEstimate,
 }
 
 /// An execution event with its provenance.
@@ -53,6 +56,8 @@ struct KnownOrder {
     /// False once a stream fill with an unknown (zero) price was folded into
     /// `notional`; a missed-fill price cannot then be derived.
     notional_trusted: bool,
+    /// SEBI algo id of the order, learned from stream fills or seeded.
+    algo_id: Option<AlgoId>,
 }
 
 impl Default for KnownOrder {
@@ -62,6 +67,7 @@ impl Default for KnownOrder {
             filled: Decimal::ZERO,
             notional: Decimal::ZERO,
             notional_trusted: true,
+            algo_id: None,
         }
     }
 }
@@ -117,8 +123,16 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
                 filled: filled_d,
                 notional,
                 notional_trusted: true,
+                algo_id: None,
             },
         );
+    }
+
+    /// Seed the algo id of an order after a restart; reconciled fills of the
+    /// order carry it. Broker tags hold only the client id, so it cannot be
+    /// recovered from the order book.
+    pub fn seed_algo_id(&mut self, order_id: impl Into<String>, algo_id: AlgoId) {
+        self.known.entry(order_id.into()).or_default().algo_id = Some(algo_id);
     }
 
     fn key(&self, order_id: &str) -> CorrelationKey {
@@ -148,10 +162,11 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
     }
 
     fn push(&mut self, event: BrokerExecutionEvent) {
-        self.pending.push_back(SourcedEvent {
-            event,
-            source: EventSource::Reconciled,
-        });
+        self.push_as(event, EventSource::Reconciled);
+    }
+
+    fn push_as(&mut self, event: BrokerExecutionEvent, source: EventSource) {
+        self.pending.push_back(SourcedEvent { event, source });
     }
 
     /// Diff the broker order book against the known view and queue the
@@ -161,7 +176,8 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
         let before = self.pending.len();
         let listed: HashSet<String> = book.iter().map(|s| s.order_id.clone()).collect();
         for snap in book {
-            self.reconcile_one(snap);
+            let trades = self.trades_for(&snap).await;
+            self.reconcile_one(snap, trades);
         }
         // Terminal orders the broker no longer lists cannot be re-diffed.
         self.known
@@ -185,7 +201,33 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
         Ok(self.pending.len() - before)
     }
 
-    fn reconcile_one(&mut self, snap: OrderSnapshot) {
+    /// The broker's trades of an order whose filled quantity grew, when they
+    /// add up exactly to the snapshot; `None` means fall back to the estimate.
+    async fn trades_for(&self, snap: &OrderSnapshot) -> Option<Vec<BrokerTrade>> {
+        let known = self
+            .known
+            .get(&snap.order_id)
+            .map_or(Decimal::ZERO, |k| k.filled);
+        let total = snap.filled_quantity.value();
+        if total <= known {
+            return None;
+        }
+        let mut trades = match self.executor.fetch_trades(&snap.order_id).await {
+            Ok(t) => t,
+            Err(err) => {
+                tracing::debug!(%err, order_id = %snap.order_id, "trade book unavailable; deriving fill");
+                return None;
+            }
+        };
+        let sum: Decimal = trades.iter().map(|t| t.quantity.value()).sum();
+        if sum != total || trades.iter().any(|t| t.quantity.value().is_zero()) {
+            return None;
+        }
+        trades.sort_by_key(|t| t.timestamp);
+        Some(trades)
+    }
+
+    fn reconcile_one(&mut self, snap: OrderSnapshot, trades: Option<Vec<BrokerTrade>>) {
         let client = self.resolve_client(&snap);
         let key = self.key(&snap.order_id);
         if let Some(id) = client
@@ -197,6 +239,7 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
         let new_filled = snap.filled_quantity.value();
 
         if new_filled > state.filled {
+            let mut advance = true;
             let delta = new_filled - state.filled;
             let unmatched = |reason| {
                 BrokerExecutionEvent::Unmatched(UnmatchedOrderUpdate {
@@ -214,48 +257,97 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
                     self.push(unmatched(UnmatchedReason::UnknownOrder));
                 }
                 Some(client_order_id) => {
-                    let derived = avg
-                        .filter(|_| state.filled.is_zero() || state.notional_trusted)
-                        .and_then(|a| a.checked_mul(new_filled))
-                        .and_then(|total| total.checked_sub(state.notional))
-                        .and_then(|missed| missed.checked_div(delta))
-                        .filter(|p| !p.is_sign_negative())
-                        .and_then(|p| Price::try_new(p).ok())
-                        .zip(Quantity::try_new(delta).ok());
-                    match derived {
-                        None => {
-                            self.push(unmatched(UnmatchedReason::MissingFillPrice));
+                    let algo_id = state.algo_id.clone().unwrap_or_else(|| AlgoId::new(""));
+                    let make =
+                        |price: Price, quantity: Quantity, cumulative: Decimal, ts| FillReport {
+                            fill_id: format!("{}:{}", snap.order_id, cumulative.normalize()),
+                            order_id: snap.order_id.clone(),
+                            client_order_id: client_order_id.into(),
+                            instrument: snap.instrument.clone(),
+                            side: snap.side,
+                            price,
+                            quantity,
+                            algo_id: algo_id.clone(),
+                            timestamp: ts,
+                            correlation_id: None,
+                            client_id: None,
+                            account_id: None,
+                            fee: Money::zero_inr(),
+                            fee_breakdown: None,
+                            trace_context: None,
+                        };
+                    // Exact path: one fill per trade beyond the known quantity.
+                    let mut exact: Vec<FillReport> = Vec::new();
+                    let mut exact_ok = trades.is_some();
+                    let mut exact_notional = Decimal::ZERO;
+                    if let Some(trades) = &trades {
+                        let mut cum = Decimal::ZERO;
+                        for t in trades {
+                            exact_notional += t.price.value() * t.quantity.value();
+                            let before = cum;
+                            cum += t.quantity.value();
+                            if cum <= state.filled {
+                                continue;
+                            }
+                            let take = cum - before.max(state.filled);
+                            match Quantity::try_new(take) {
+                                Ok(q) => exact.push(make(t.price, q, cum, t.timestamp)),
+                                Err(_) => {
+                                    exact_ok = false;
+                                    break;
+                                }
+                            }
                         }
-                        Some((price, quantity)) => {
-                            let fill = FillReport {
-                                fill_id: format!("{}:{}", snap.order_id, new_filled.normalize()),
-                                order_id: snap.order_id.clone(),
-                                client_order_id: client_order_id.into(),
-                                instrument: snap.instrument.clone(),
-                                side: snap.side,
-                                price,
-                                quantity,
-                                algo_id: AlgoId::new(""),
-                                timestamp: snap.timestamp,
-                                correlation_id: None,
-                                client_id: None,
-                                account_id: None,
-                                fee: Money::zero_inr(),
-                                fee_breakdown: None,
-                                trace_context: None,
-                            };
+                    }
+                    if exact_ok && !exact.is_empty() {
+                        for fill in exact {
                             self.push(BrokerExecutionEvent::Fill(fill));
+                        }
+                        advance = true;
+                        state.notional = exact_notional;
+                        state.notional_trusted = true;
+                    } else {
+                        let derived = avg
+                            .filter(|_| state.filled.is_zero() || state.notional_trusted)
+                            .and_then(|a| a.checked_mul(new_filled))
+                            .and_then(|total| total.checked_sub(state.notional))
+                            .and_then(|missed| missed.checked_div(delta))
+                            .filter(|p| !p.is_sign_negative())
+                            .and_then(|p| Price::try_new(p).ok())
+                            .zip(Quantity::try_new(delta).ok());
+                        match derived {
+                            None => {
+                                // No fill emitted: do not advance, so a later
+                                // price still yields the fill.
+                                advance = false;
+                                self.push(unmatched(UnmatchedReason::MissingFillPrice));
+                            }
+                            Some((price, quantity)) => {
+                                let fill = make(price, quantity, new_filled, snap.timestamp);
+                                self.push_as(
+                                    BrokerExecutionEvent::Fill(fill),
+                                    EventSource::ReconciledEstimate,
+                                );
+                                if let Some(a) = avg {
+                                    state.notional = a * new_filled;
+                                    state.notional_trusted = true;
+                                }
+                            }
                         }
                     }
                 }
             }
-            if let Some(a) = avg {
+            if client.is_none()
+                && let Some(a) = avg
+            {
                 state.notional = a * new_filled;
                 state.notional_trusted = true;
             }
-            state.filled = new_filled;
-            self.inner
-                .seed_cumulative_fill(&snap.order_id, snap.filled_quantity);
+            if advance {
+                state.filled = new_filled;
+                self.inner
+                    .seed_cumulative_fill(&snap.order_id, snap.filled_quantity);
+            }
         }
 
         if !state.status.is_terminal() {
@@ -313,6 +405,9 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
         match event {
             BrokerExecutionEvent::Fill(fill) => {
                 let k = self.known.entry(fill.order_id.clone()).or_default();
+                if !fill.algo_id.as_str().is_empty() {
+                    k.algo_id = Some(fill.algo_id.clone());
+                }
                 k.filled += fill.quantity.value();
                 k.notional += fill.price.value() * fill.quantity.value();
                 if fill.price.value().is_zero() {

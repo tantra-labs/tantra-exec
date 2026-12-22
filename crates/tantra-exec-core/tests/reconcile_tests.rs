@@ -1,23 +1,25 @@
 //! Reconciliation / correlation-store contract tests.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use proptest::prelude::*;
 use rust_decimal::Decimal;
+use tantra_core::AlgoId;
 use tantra_core::uuid::Uuid;
 use tantra_exec_core::{
-    BrokerError, BrokerExecutionEvent, BrokerExecutor, CorrelationKey, EventSource, Exchange,
-    ExecutionStream, InMemoryOrderCorrelationStore, InstrumentId, OrderAck, OrderCorrelationStore,
-    OrderRequest, OrderSide, OrderSnapshot, OrderStatus, OrderType, Price, Quantity,
-    ReconcilingStream, UnmatchedReason,
+    BrokerError, BrokerExecutionEvent, BrokerExecutor, BrokerTrade, CorrelationKey, EventSource,
+    Exchange, ExecutionStream, InMemoryOrderCorrelationStore, InstrumentId, OrderAck,
+    OrderCorrelationStore, OrderRequest, OrderSide, OrderSnapshot, OrderStatus, OrderType, Price,
+    Quantity, ReconcilingStream, UnmatchedReason,
 };
 
 struct FakeExecutor {
     books: Mutex<VecDeque<Vec<OrderSnapshot>>>,
     last: Mutex<Vec<OrderSnapshot>>,
+    trades: Mutex<HashMap<String, Vec<BrokerTrade>>>,
 }
 
 impl FakeExecutor {
@@ -25,7 +27,11 @@ impl FakeExecutor {
         Arc::new(Self {
             books: Mutex::new(books.into()),
             last: Mutex::new(Vec::new()),
+            trades: Mutex::new(HashMap::new()),
         })
+    }
+    fn script_trades(&self, order_id: &str, trades: Vec<BrokerTrade>) {
+        self.trades.lock().unwrap().insert(order_id.into(), trades);
     }
     fn push(&self, book: Vec<OrderSnapshot>) {
         self.books.lock().unwrap().push_back(book);
@@ -53,6 +59,14 @@ impl BrokerExecutor for FakeExecutor {
             *last = next;
         }
         Ok(last.clone())
+    }
+    async fn fetch_trades(&self, order_id: &str) -> Result<Vec<BrokerTrade>, BrokerError> {
+        self.trades
+            .lock()
+            .unwrap()
+            .get(order_id)
+            .cloned()
+            .ok_or_else(|| BrokerError::InvalidRequest("no trades scripted".into()))
     }
 }
 
@@ -148,7 +162,7 @@ async fn ws_drop_mid_fill_recovers_missed_delta_exactly() {
     let n = rs.reconcile().await.unwrap();
     assert_eq!(n, 1);
     let ev = rs.next_sourced().await.unwrap();
-    assert_eq!(ev.source, EventSource::Reconciled);
+    assert_eq!(ev.source, EventSource::ReconciledEstimate);
     match ev.event {
         BrokerExecutionEvent::Fill(f) => {
             assert_eq!(f.quantity.value(), dec(60));
@@ -541,4 +555,245 @@ async fn zero_price_stream_fill_makes_missed_fill_unpriced() {
         }
         other => panic!("expected unmatched, got {other:?}"),
     }
+}
+
+fn trade(id: &str, order_id: &str, qty: u64, price: &str, secs: i64) -> BrokerTrade {
+    BrokerTrade {
+        trade_id: id.into(),
+        order_id: order_id.into(),
+        price: Price::from_rupees(price).unwrap(),
+        quantity: Quantity::from_u64(qty),
+        timestamp: chrono::DateTime::from_timestamp(1_700_000_000 + secs, 0).unwrap(),
+    }
+}
+
+async fn next_fill(
+    rs: &mut ReconcilingStream<FakeStream>,
+) -> (EventSource, tantra_exec_core::FillReport) {
+    let ev = rs.next_sourced().await.unwrap();
+    match ev.event {
+        BrokerExecutionEvent::Fill(f) => (ev.source, f),
+        other => panic!("expected fill, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn small_missed_fill_on_large_order_uses_exact_trade_price() {
+    let cid = Uuid::new_v4();
+    // Broker average is rounded to 2 dp: derived price would be 100.50.
+    let (mut rs, exec, _s, _) = mk(vec![vec![snap(
+        "E1",
+        Some(cid),
+        100,
+        Some("100.01"),
+        OrderStatus::Filled,
+    )]]);
+    rs.seed_known(
+        "E1",
+        OrderStatus::PartiallyFilled,
+        Quantity::from_u64(99),
+        Some(Price::from_rupees("100.0").unwrap()),
+    );
+    exec.script_trades(
+        "E1",
+        vec![
+            trade("t1", "E1", 99, "100.00", 0),
+            trade("t2", "E1", 1, "100.35", 5),
+        ],
+    );
+    let (src, f) = next_fill(&mut rs).await;
+    assert_eq!(src, EventSource::Reconciled);
+    assert_eq!(f.price.value(), Decimal::from_str_exact("100.35").unwrap());
+    assert_eq!(f.quantity.value(), dec(1));
+    assert_eq!(f.fill_id, "E1:100");
+    assert_eq!(f.timestamp.timestamp(), 1_700_000_005);
+}
+
+#[tokio::test]
+async fn trade_straddling_known_quantity_contributes_only_its_excess() {
+    let cid = Uuid::new_v4();
+    let (mut rs, exec, _s, _) = mk(vec![vec![snap(
+        "E2",
+        Some(cid),
+        100,
+        Some("10"),
+        OrderStatus::Filled,
+    )]]);
+    rs.seed_known(
+        "E2",
+        OrderStatus::PartiallyFilled,
+        Quantity::from_u64(30),
+        None,
+    );
+    exec.script_trades(
+        "E2",
+        vec![
+            trade("a", "E2", 20, "10", 0),
+            trade("b", "E2", 20, "11", 1), // spans 20..40, known 30
+            trade("c", "E2", 60, "12", 2),
+        ],
+    );
+    let (_, f1) = next_fill(&mut rs).await;
+    assert_eq!(
+        (f1.quantity.value(), f1.price.value(), f1.fill_id.as_str()),
+        (dec(10), dec(11), "E2:40")
+    );
+    let (_, f2) = next_fill(&mut rs).await;
+    assert_eq!(
+        (f2.quantity.value(), f2.price.value(), f2.fill_id.as_str()),
+        (dec(60), dec(12), "E2:100")
+    );
+}
+
+#[tokio::test]
+async fn inconsistent_or_failing_trade_book_falls_back_to_tagged_estimate() {
+    let cid = Uuid::new_v4();
+    // Trades add up to 90, snapshot says 100.
+    let (mut rs, exec, _s, _) = mk(vec![vec![snap(
+        "E3",
+        Some(cid),
+        100,
+        Some("10"),
+        OrderStatus::Filled,
+    )]]);
+    exec.script_trades("E3", vec![trade("a", "E3", 90, "10", 0)]);
+    let (src, f) = next_fill(&mut rs).await;
+    assert_eq!(src, EventSource::ReconciledEstimate);
+    assert_eq!(f.quantity.value(), dec(100));
+
+    // fetch_trades errors (nothing scripted).
+    let (mut rs, _e, _s, _) = mk(vec![vec![snap(
+        "E4",
+        Some(cid),
+        100,
+        Some("10"),
+        OrderStatus::Filled,
+    )]]);
+    let (src, f) = next_fill(&mut rs).await;
+    assert_eq!(src, EventSource::ReconciledEstimate);
+    assert_eq!(f.price.value(), dec(10));
+}
+
+#[tokio::test]
+async fn missing_price_does_not_advance_so_a_later_book_price_yields_the_fill() {
+    let cid = Uuid::new_v4();
+    let (mut rs, exec, _s, seeds) = mk(vec![
+        vec![snap("L1", Some(cid), 5, None, OrderStatus::PartiallyFilled)],
+        vec![snap(
+            "L1",
+            Some(cid),
+            5,
+            Some("20"),
+            OrderStatus::PartiallyFilled,
+        )],
+    ]);
+    match rs.next_sourced().await.unwrap().event {
+        BrokerExecutionEvent::Unmatched(u) => {
+            assert_eq!(u.reason, UnmatchedReason::MissingFillPrice)
+        }
+        other => panic!("expected unmatched, got {other:?}"),
+    }
+    assert!(
+        seeds.lock().unwrap().is_empty(),
+        "inner stream must not advance"
+    );
+    let _ = exec;
+    assert_eq!(rs.reconcile().await.unwrap(), 1);
+    let (_, f) = next_fill(&mut rs).await;
+    assert_eq!((f.quantity.value(), f.price.value()), (dec(5), dec(20)));
+}
+
+#[tokio::test]
+async fn missing_price_then_later_stream_fill_is_not_swallowed() {
+    let cid = Uuid::new_v4();
+    let (mut rs, _e) = mk_with(
+        vec![vec![snap(
+            "L2",
+            Some(cid),
+            5,
+            None,
+            OrderStatus::PartiallyFilled,
+        )]],
+        vec![stream_fill("L2", cid, 5, 5, "21")],
+        false,
+        mem(),
+    );
+    assert!(matches!(
+        rs.next_sourced().await.unwrap().event,
+        BrokerExecutionEvent::Unmatched(_)
+    ));
+    let ev = rs.next_sourced().await.unwrap();
+    assert_eq!(ev.source, EventSource::Stream);
+    match ev.event {
+        BrokerExecutionEvent::Fill(f) => assert_eq!(f.quantity.value(), dec(5)),
+        other => panic!("expected fill, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn algo_id_comes_from_seed_and_from_an_earlier_stream_fill() {
+    let cid = Uuid::new_v4();
+    // Seeded.
+    let (mut rs, _e, _s, _) = mk(vec![vec![snap(
+        "A1",
+        Some(cid),
+        10,
+        Some("10"),
+        OrderStatus::PartiallyFilled,
+    )]]);
+    rs.seed_algo_id("A1", AlgoId::new("ALGO-SEED"));
+    let (_, f) = next_fill(&mut rs).await;
+    assert_eq!(f.algo_id.as_str(), "ALGO-SEED");
+
+    // Learned from an earlier stream fill (stream_fill carries "algo").
+    let (mut rs, exec) = mk_with(
+        vec![vec![]],
+        vec![stream_fill("A2", cid, 4, 4, "10")],
+        false,
+        mem(),
+    );
+    let live = rs.next_sourced().await.unwrap();
+    assert_eq!(live.source, EventSource::Stream);
+    exec.push(vec![snap(
+        "A2",
+        Some(cid),
+        10,
+        Some("10"),
+        OrderStatus::PartiallyFilled,
+    )]);
+    assert_eq!(rs.reconcile().await.unwrap(), 1);
+    let (_, f) = next_fill(&mut rs).await;
+    assert_eq!(f.algo_id.as_str(), "algo");
+    assert_eq!(f.quantity.value(), dec(6));
+}
+
+#[tokio::test]
+async fn unknown_order_is_reported_once_per_change() {
+    let (mut rs, _e, _s, seeds) = mk(vec![
+        vec![snap(
+            "U1",
+            None,
+            5,
+            Some("10"),
+            OrderStatus::PartiallyFilled,
+        )],
+        vec![snap(
+            "U1",
+            None,
+            5,
+            Some("10"),
+            OrderStatus::PartiallyFilled,
+        )],
+        vec![snap(
+            "U1",
+            None,
+            8,
+            Some("10"),
+            OrderStatus::PartiallyFilled,
+        )],
+    ]);
+    assert_eq!(rs.reconcile().await.unwrap(), 1);
+    assert!(!seeds.lock().unwrap().is_empty());
+    assert_eq!(rs.reconcile().await.unwrap(), 0);
+    assert_eq!(rs.reconcile().await.unwrap(), 1);
 }

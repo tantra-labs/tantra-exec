@@ -160,6 +160,21 @@ impl BrokerHealth {
     }
 }
 
+/// One execution (trade) of an order as reported by the broker trade book.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BrokerTrade {
+    /// Broker-assigned trade ID
+    pub trade_id: String,
+    /// Broker-assigned order ID the trade belongs to
+    pub order_id: String,
+    /// Exact execution price
+    pub price: Price,
+    /// Executed quantity
+    pub quantity: Quantity,
+    /// Execution time
+    pub timestamp: DateTime<Utc>,
+}
+
 /// Point-in-time snapshot of a single order resting at the broker
 /// (from the broker order book / pending orders API).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

@@ -42,7 +42,7 @@ use crate::error::BrokerError;
 use crate::executor::BrokerExecutor;
 use crate::margin::BasketMarginEstimate;
 use crate::order_norm::ValidatedOrder;
-use crate::types::{BrokerHealth, BrokerMargins, BrokerPosition, OrderSnapshot};
+use crate::types::{BrokerHealth, BrokerMargins, BrokerPosition, BrokerTrade, OrderSnapshot};
 
 /// Bounded default wait duration for [`TokenBucketRateLimiter::acquire`].
 pub const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(5);
@@ -920,6 +920,12 @@ impl<E: BrokerExecutor> BrokerExecutor for RateLimitedBroker<E> {
         self.budget_for(RateClass::Read, RequestPriority::Low)
             .await?;
         self.inner.fetch_order_book().await
+    }
+
+    async fn fetch_trades(&self, order_id: &str) -> Result<Vec<BrokerTrade>, BrokerError> {
+        self.budget_for(RateClass::Read, RequestPriority::Low)
+            .await?;
+        self.inner.fetch_trades(order_id).await
     }
 
     async fn find_by_client_order_id(

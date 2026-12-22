@@ -69,7 +69,8 @@ pub use tag::{
     UPSTOX_TAG_MAX_LEN,
 };
 pub use types::{
-    BrokerHealth, BrokerMargins, BrokerPosition, OrderSnapshot, PositionSide, ProductCodes,
+    BrokerHealth, BrokerMargins, BrokerPosition, BrokerTrade, OrderSnapshot, PositionSide,
+    ProductCodes,
 };
 pub use wiring::{BrokerEnumMap, OrderTypeKind};
 

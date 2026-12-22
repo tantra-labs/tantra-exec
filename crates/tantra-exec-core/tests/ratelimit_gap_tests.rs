@@ -260,3 +260,49 @@ proptest! {
         })?;
     }
 }
+
+struct TradeBroker;
+
+#[async_trait::async_trait]
+impl BrokerExecutor for TradeBroker {
+    fn name(&self) -> &str {
+        "zerodha"
+    }
+    async fn place_order(&self, _req: OrderRequest) -> Result<OrderAck, BrokerError> {
+        Err(BrokerError::InvalidRequest("unused".into()))
+    }
+    async fn cancel_order(&self, _order_id: &str) -> Result<(), BrokerError> {
+        Ok(())
+    }
+    async fn get_order_status(&self, _order_id: &str) -> Result<OrderStatus, BrokerError> {
+        Ok(OrderStatus::New)
+    }
+    async fn fetch_trades(
+        &self,
+        order_id: &str,
+    ) -> Result<Vec<tantra_exec_core::BrokerTrade>, BrokerError> {
+        Ok(vec![tantra_exec_core::BrokerTrade {
+            trade_id: "T1".into(),
+            order_id: order_id.into(),
+            price: Price::from_rupees("101.25").unwrap(),
+            quantity: Quantity::from_u64(3),
+            timestamp: chrono::Utc::now(),
+        }])
+    }
+}
+
+#[tokio::test]
+async fn rate_limited_broker_forwards_fetch_trades_on_the_read_budget() {
+    let broker = RateLimitedBroker::preset(TradeBroker)
+        .unwrap()
+        .max_wait(Duration::from_millis(50));
+    let trades = broker.fetch_trades("ORD-9").await.unwrap();
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0].order_id, "ORD-9");
+    // Zerodha Read bucket holds 10 tokens: the call above spent one.
+    for _ in 0..9 {
+        broker.fetch_trades("ORD-9").await.unwrap();
+    }
+    let err = broker.fetch_trades("ORD-9").await.unwrap_err();
+    assert!(matches!(err, BrokerError::RateLimited(_)));
+}

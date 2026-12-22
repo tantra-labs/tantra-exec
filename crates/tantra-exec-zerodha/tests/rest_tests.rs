@@ -556,3 +556,64 @@ async fn flat_position_with_explicit_zero_quantity_is_valid() {
     .expect("flat position");
     assert_eq!(ok[0].side, PositionSide::Flat);
 }
+
+async fn trades_with(rows: Value) -> Result<Vec<tantra_exec_core::BrokerTrade>, BrokerError> {
+    let app = Router::new().route(
+        "/orders/:order_id/trades",
+        get(move |Path(order_id): Path<String>| {
+            let rows = rows.clone();
+            async move {
+                assert_eq!(order_id, "ORD1");
+                Json(json!({"status": "success", "data": rows}))
+            }
+        }),
+    );
+    let base = spawn_mock(app).await;
+    ZerodhaExecutor::with_base_url("k", "t", base)
+        .fetch_trades("ORD1")
+        .await
+}
+
+#[tokio::test]
+async fn fetch_trades_maps_price_quantity_and_ist_time() {
+    let trades = trades_with(json!([
+        {"trade_id": "10000000", "order_id": "ORD1", "average_price": 100.35,
+         "quantity": 1, "fill_timestamp": "2022-03-03 09:24:25",
+         "exchange_timestamp": "2022-03-03 09:24:25"},
+        {"trade_id": "10000001", "order_id": "ORD1", "average_price": "99.95",
+         "quantity": 4, "exchange_timestamp": "2022-03-03 09:24:30"}
+    ]))
+    .await
+    .unwrap();
+    assert_eq!(trades.len(), 2);
+    assert_eq!(trades[0].trade_id, "10000000");
+    assert_eq!(
+        trades[0].price.value(),
+        "100.35".parse::<Decimal>().unwrap()
+    );
+    assert_eq!(trades[0].quantity.value(), Decimal::from(1));
+    // 09:24:25 IST == 03:54:25 UTC
+    assert_eq!(
+        trades[0].timestamp.to_rfc3339(),
+        "2022-03-03T03:54:25+00:00"
+    );
+    assert_eq!(trades[1].price.value(), "99.95".parse::<Decimal>().unwrap());
+    assert_eq!(
+        trades[1].timestamp.to_rfc3339(),
+        "2022-03-03T03:54:30+00:00"
+    );
+}
+
+#[tokio::test]
+async fn fetch_trades_malformed_row_is_typed_error_not_empty() {
+    let missing_price = trades_with(json!([
+        {"trade_id": "1", "quantity": 1, "fill_timestamp": "2022-03-03 09:24:25"}
+    ]))
+    .await;
+    assert!(matches!(missing_price, Err(BrokerError::Transport(_))));
+    let no_time = trades_with(json!([
+        {"trade_id": "1", "average_price": 10, "quantity": 1}
+    ]))
+    .await;
+    assert!(matches!(no_time, Err(BrokerError::Transport(_))));
+}
