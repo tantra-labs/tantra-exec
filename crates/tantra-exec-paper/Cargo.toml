@@ -57,6 +57,10 @@ name = "sim_port_tests"
 required-features = ["broker-adapter"]
 
 [[test]]
+name = "sim_open_orders_tests"
+required-features = ["broker-adapter"]
+
+[[test]]
 name = "cashflow_deposit_tests"
 required-features = ["broker-adapter"]
 

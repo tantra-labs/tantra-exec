@@ -119,6 +119,38 @@ impl tantra_exec_core::sim::SimExecutionPort for PaperExchangeExecutor {
     fn cancel_order(&self, broker_order_id: &str, now: DateTime<Utc>) -> Result<(), String> {
         self.cancel_order_sync(broker_order_id, now)
     }
+
+    fn open_orders(
+        &self,
+        _now: DateTime<Utc>,
+    ) -> Result<Vec<tantra_exec_core::sim::SimOpenOrder>, String> {
+        let exchange = self
+            .exchange
+            .lock()
+            .map_err(|_| "paper exchange lock poisoned".to_string())?;
+        let mut open: Vec<_> = exchange
+            .orders
+            .iter()
+            .filter(|(_, o)| {
+                matches!(
+                    o.state,
+                    OrderState::New
+                        | OrderState::Working
+                        | OrderState::StopTriggered
+                        | OrderState::PartiallyFilled
+                )
+            })
+            .map(|(id, o)| tantra_exec_core::sim::SimOpenOrder {
+                broker_order_id: id.clone(),
+                client_order_id: Some(o.client_order_id),
+                instrument: o.instrument.clone(),
+                side: o.side,
+                remaining: o.remaining_qty,
+            })
+            .collect();
+        open.sort_by(|a, b| a.broker_order_id.cmp(&b.broker_order_id));
+        Ok(open)
+    }
 }
 
 /// Map the paper lifecycle state to the canonical [`OrderStatus`].

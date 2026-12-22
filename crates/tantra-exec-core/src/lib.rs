@@ -59,7 +59,7 @@ pub use ratelimit::{
 };
 pub use reconcile::{EventSource, ReconcilingStream, SourcedEvent};
 pub use sequencing::sequence_hedged_spread_legs;
-pub use sim::SimExecutionPort;
+pub use sim::{SimExecutionPort, SimOpenOrder};
 pub use stream::{
     BrokerExecutionEvent, ChannelExecutionStream, ExecutionEventSink, ExecutionStream,
     UnmatchedOrderUpdate, UnmatchedReason,

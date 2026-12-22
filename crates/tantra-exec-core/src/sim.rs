@@ -4,7 +4,23 @@
 
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
-use tantra_core::OrderRequest;
+use tantra_core::{InstrumentId, OrderRequest, OrderSide, Quantity};
+use uuid::Uuid;
+
+/// One order still resting at a simulated venue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimOpenOrder {
+    /// Venue order id, as returned by `submit_order`.
+    pub broker_order_id: String,
+    /// Client order id the order was submitted under, when the venue keeps it.
+    pub client_order_id: Option<Uuid>,
+    /// Traded instrument.
+    pub instrument: InstrumentId,
+    /// Order direction.
+    pub side: OrderSide,
+    /// Quantity still unfilled.
+    pub remaining: Quantity,
+}
 
 /// Abstraction for a broker execution venue.
 ///
@@ -20,6 +36,13 @@ pub trait SimExecutionPort: Send + Sync {
 
     /// Request cancellation of an open order by broker order ID at instant `now`.
     fn cancel_order(&self, broker_order_id: &str, now: DateTime<Utc>) -> Result<(), String>;
+
+    /// List the orders still resting at the venue at instant `now`.
+    ///
+    /// The default reports that the venue cannot list open orders.
+    fn open_orders(&self, _now: DateTime<Utc>) -> Result<Vec<SimOpenOrder>, String> {
+        Err("open orders are not supported by this venue".into())
+    }
 }
 
 impl<T: SimExecutionPort + ?Sized> SimExecutionPort for Arc<T> {
@@ -33,5 +56,9 @@ impl<T: SimExecutionPort + ?Sized> SimExecutionPort for Arc<T> {
 
     fn cancel_order(&self, broker_order_id: &str, now: DateTime<Utc>) -> Result<(), String> {
         (**self).cancel_order(broker_order_id, now)
+    }
+
+    fn open_orders(&self, now: DateTime<Utc>) -> Result<Vec<SimOpenOrder>, String> {
+        (**self).open_orders(now)
     }
 }
