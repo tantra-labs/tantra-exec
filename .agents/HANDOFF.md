@@ -4,7 +4,11 @@
 (paper SPAN margin) and design-review gaps 0006–0012 open.
 **Date**: 2026-12-22 · Repo: `tantra-exec` · Branch: `main`
 
-## Latest: exits after the daily-loss halt (2026-12-22)
+## Latest: reconciled fills from the trade book (2026-12-22)
+
+- Gap 0019 closed (this change): `BrokerTrade` / `BrokerExecutor::fetch_trades` (Zerodha only), exact reconciled fills, `EventSource::ReconciledEstimate` for derived ones, `ReconcilingStream::seed_algo_id`, no known-quantity advance after `MissingFillPrice`. Runtime must seed algo ids after restart.
+
+## Prior batch: exits after the daily-loss halt (2026-12-22)
 
 - `3560a60` (`tantra-runtime` plan 0017 D): when the gate refuses for the daily-loss limit or its halt, `RiskGatedExecutor::place_order` reads the inner broker's order book, then its positions, and lets an order that only closes what is held through `check_order_reducing`. Placements are serialised; an instrument held in more than one product is not closed this way; broker reads are bounded to 2 s. `submit_bracket` still uses the plain check. Live execution does not use this wrapper today (`ExecutionActor::with_exec_stack` has no caller).
 
@@ -27,7 +31,6 @@
   comes from tantra-market `evaluate_option_structure` meanwhile.
 - Zerodha basket margin uses the executor's default `product` (like `place_order`); Upstox and
   Angel One keep the default (not implemented).
-- Paper cash is aggregate per `AccountId`, INR-only; no wall clock inside `PaperExchange`.
 - WASM: exec-core declares a trimmed tokio; exec-paper adds wasm-target `getrandom` features.
 - `BrokerExecutionEvent` gained `Unmatched`; nothing outside this repo matches it today, so the new
   variant was safe (unlike `BrokerError` / `ExchangeEvent`, see above).
