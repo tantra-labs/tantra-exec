@@ -632,7 +632,7 @@ impl<E: BrokerExecutor> BrokerExecutor for RiskGatedExecutor<E> {
         };
         self.risk_engine.with(|engine| {
             engine
-                .check_stop_update(side, current_stop, new_stop)
+                .check_stop_update(side, current_stop, new_stop, Utc::now())
                 .map_err(BrokerError::from)
         })?;
         let update = self
