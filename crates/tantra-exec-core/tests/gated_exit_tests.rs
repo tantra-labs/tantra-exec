@@ -141,3 +141,25 @@ async fn without_positions_from_the_broker_an_exit_is_refused() {
         gate.place_order(req(1, OrderSide::Sell, 1)).await
     ));
 }
+
+#[tokio::test]
+async fn an_operator_halted_order_is_refused_and_recorded_once() {
+    let (gate, engine) = halted(vec![position(PositionSide::Long, 10)]);
+    engine.with(|e| e.halt_global("desk", chrono::Utc::now()));
+    let before = engine.with(|e| e.total_refusals());
+    assert!(is_refusal(
+        gate.place_order(req(1, OrderSide::Sell, 10)).await
+    ));
+    assert_eq!(engine.with(|e| e.total_refusals()) - before, 1);
+}
+
+#[tokio::test]
+async fn a_passed_exit_records_no_refusal_and_a_refused_one_records_one() {
+    let (gate, engine) = halted(vec![position(PositionSide::Long, 10)]);
+    assert!(gate.place_order(req(1, OrderSide::Sell, 10)).await.is_ok());
+    assert_eq!(engine.with(|e| e.total_refusals()), 0);
+    assert!(is_refusal(
+        gate.place_order(req(2, OrderSide::Buy, 5)).await
+    ));
+    assert_eq!(engine.with(|e| e.total_refusals()), 1);
+}

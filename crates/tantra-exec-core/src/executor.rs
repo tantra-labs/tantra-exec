@@ -357,19 +357,18 @@ impl<E: BrokerExecutor> RiskGatedExecutor<E> {
         let _placing = self.exits.lock().await;
         let now = Utc::now();
 
-        // 1. Mandatory Pre-Trade Risk Gate Evaluation
-        let first = self
-            .risk_engine
-            .with(|engine| engine.check_order(&req, now).map_err(Box::new));
-        if let Err(refusal) = first {
-            if !matches!(
-                *refusal,
-                tantra_risk::RiskRefusal::DailyLossExceeded { .. }
-                    | tantra_risk::RiskRefusal::GlobalHalted { .. }
-                    | tantra_risk::RiskRefusal::AlgoHalted { .. }
-            ) {
-                return Err(BrokerError::from(*refusal));
-            }
+        // 1. Mandatory Pre-Trade Risk Gate Evaluation. A refusal a closing order could lift
+        // is not recorded until it is known whether the order closes.
+        let first = self.risk_engine.with(|engine| {
+            engine
+                .check_order_deferring_exit(&req, now)
+                .map_err(Box::new)
+        });
+        if let Err(gate) = first {
+            let deferred = match *gate {
+                tantra_risk::GateRefusal::Final(refusal) => return Err(BrokerError::from(refusal)),
+                tantra_risk::GateRefusal::LiftableByExit(deferred) => deferred,
+            };
             match tokio::time::timeout(EXIT_CHECK_TIMEOUT, self.closable(&req)).await {
                 Ok(Ok(room)) if req.quantity.as_decimal() <= room => {
                     self.risk_engine.with(|engine| {
@@ -378,7 +377,12 @@ impl<E: BrokerExecutor> RiskGatedExecutor<E> {
                             .map_err(BrokerError::from)
                     })?;
                 }
-                _ => return Err(BrokerError::from(*refusal)),
+                _ => {
+                    let refusal = self
+                        .risk_engine
+                        .with(|engine| engine.record_deferred_refusal(deferred));
+                    return Err(BrokerError::from(refusal));
+                }
             }
         }
 
