@@ -303,6 +303,7 @@ impl PaperExchange {
                     side: order.side,
                     order_type: order.order_type,
                     tif: order.tif,
+                    product: order.product,
                     original_qty: order.quantity,
                     remaining_qty: order.quantity,
                     filled_qty: Quantity::ZERO,
@@ -380,6 +381,7 @@ impl PaperExchange {
             side: order.side,
             order_type: order.order_type,
             tif: order.tif,
+            product: order.product,
             original_qty: order.quantity,
             remaining_qty: order.quantity,
             filled_qty: Quantity::ZERO,
@@ -1100,6 +1102,7 @@ impl PaperExchange {
                 working.instrument.clone(),
                 working.side,
                 working.client_order_id,
+                working.product,
             );
             (is_filled, snapshot)
         };
@@ -1121,6 +1124,7 @@ impl PaperExchange {
             fee: Money::inr(fee),
             fee_breakdown: None,
             trace_context: None,
+            product: snapshot.3,
         };
         self.fill_seq += 1;
         self.fills.push(fill.clone());

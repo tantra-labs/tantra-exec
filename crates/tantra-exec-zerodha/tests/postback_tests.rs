@@ -328,3 +328,25 @@ fn fill_without_average_or_limit_price_is_not_fabricated() {
         "no fill may carry a fabricated zero price"
     );
 }
+
+#[test]
+fn recovered_fill_takes_the_postbacks_product() {
+    // Core plan 0009: CNC -> Delivery, MIS -> Intraday, from the broker record.
+    let secret = "SECRET";
+    for (code, expected) in [
+        ("CNC", tantra_core::Product::Delivery),
+        ("MIS", tantra_core::Product::Intraday),
+    ] {
+        let mut frame = sample_postback(
+            "COMPLETE",
+            100,
+            postback_checksum(secret, "220303000308932", "2022-03-03 09:24:25"),
+        );
+        frame["product"] = json!(code);
+        let events = decode_postback_payload(&frame, secret, &mut HashMap::new(), None).unwrap();
+        match &events[0] {
+            BrokerExecutionEvent::Fill(fill) => assert_eq!(fill.product, expected),
+            other => panic!("expected fill, got {other:?}"),
+        }
+    }
+}

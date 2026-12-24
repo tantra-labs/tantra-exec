@@ -21,7 +21,7 @@ fn payload_construction_is_exact_decimal_and_carries_idempotent_tag() {
         "algo-alpha",
     );
 
-    let payload = ZerodhaExecutor::build_order_payload(&req, Product::Delivery).unwrap();
+    let payload = ZerodhaExecutor::build_order_payload(&req).unwrap();
     assert_eq!(payload.get("tradingsymbol").unwrap(), "RELIANCE");
     assert_eq!(payload.get("exchange").unwrap(), "NSE");
     assert_eq!(payload.get("transaction_type").unwrap(), "BUY");
@@ -56,7 +56,8 @@ fn payload_products_map_all_taxonomy_variants() {
         (Product::Normal, "NRML"),
         (Product::Mtf, "MTF"),
     ] {
-        let payload = ZerodhaExecutor::build_order_payload(&req, product).unwrap();
+        let payload =
+            ZerodhaExecutor::build_order_payload(&req.clone().with_product(product)).unwrap();
         assert_eq!(payload.get("product").unwrap(), token);
     }
 }
@@ -72,7 +73,8 @@ fn payload_rejects_fractional_and_misaligned_values() {
         Quantity::try_new(rust_decimal::Decimal::from_str_exact("10.5").unwrap()).unwrap(),
         "algo-x",
     );
-    let err = ZerodhaExecutor::build_order_payload(&req, Product::Intraday).unwrap_err();
+    let err = ZerodhaExecutor::build_order_payload(&req.clone().with_product(Product::Intraday))
+        .unwrap_err();
     assert!(matches!(err, BrokerError::InvalidRequest(_)));
 
     // Tick-misaligned limit price must be refused, never rounded silently.
@@ -84,7 +86,7 @@ fn payload_rejects_fractional_and_misaligned_values() {
         Quantity::from_u64(10),
         "algo-x",
     );
-    let err = ZerodhaExecutor::build_order_payload(&req, Product::Delivery).unwrap_err();
+    let err = ZerodhaExecutor::build_order_payload(&req).unwrap_err();
     assert!(err.to_string().contains("tick misalignment"));
 }
 
@@ -101,7 +103,8 @@ fn stop_limit_payload_carries_both_prices() {
         Quantity::from_u64(100),
         "algo-stop",
     );
-    let payload = ZerodhaExecutor::build_order_payload(&req, Product::Intraday).unwrap();
+    let payload =
+        ZerodhaExecutor::build_order_payload(&req.clone().with_product(Product::Intraday)).unwrap();
     assert_eq!(payload.get("order_type").unwrap(), "SL");
     assert_eq!(payload.get("price").unwrap(), "1499.25");
     assert_eq!(payload.get("trigger_price").unwrap(), "1500.00");
@@ -109,11 +112,27 @@ fn stop_limit_payload_carries_both_prices() {
 }
 
 #[test]
-fn adapter_default_product_is_cnc_delivery() {
+fn adapter_name_is_zerodha() {
     use tantra_exec_core::BrokerExecutor;
     let exec = ZerodhaExecutor::new("key", "token");
     assert_eq!(exec.name(), "zerodha");
-    assert_eq!(exec.product, Product::Delivery);
-    let exec = exec.with_product(Product::Intraday);
-    assert_eq!(exec.product, Product::Intraday);
+}
+
+#[test]
+fn order_product_selects_the_wire_code_and_unsupported_is_refused() {
+    // Core plan 0009: the order's own product is sent; no substitution.
+    let base = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(9),
+        InstrumentId::try_new(Exchange::Nse, "TCS").unwrap(),
+        OrderSide::Buy,
+        OrderType::Market,
+        Quantity::from_u64(10),
+        "algo-x",
+    );
+    let sent = ZerodhaExecutor::build_order_payload(&base.clone().with_product(Product::Intraday))
+        .unwrap();
+    assert_eq!(sent.get("product").unwrap(), "MIS");
+    let err =
+        ZerodhaExecutor::build_order_payload(&base.with_product(Product::CoverOrder)).unwrap_err();
+    assert!(!matches!(err, BrokerError::Transport(_)), "{err:?}");
 }

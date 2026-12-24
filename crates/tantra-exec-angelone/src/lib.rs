@@ -86,25 +86,21 @@ fn order_price_legs(order_type: &OrderType) -> Result<(String, String), BrokerEr
 /// and the `symboltoken` falls back to the symbol when no token is attached.
 /// Every placement carries the idempotent 20-char Base32 correlation `tag`
 /// derived from [`OrderRequest::client_order_id`].
-pub fn build_order_payload(req: &OrderRequest, product: Product) -> Result<Value, BrokerError> {
+pub fn build_order_payload(req: &OrderRequest) -> Result<Value, BrokerError> {
     let spec = InstrumentSpec::default_for(&req.instrument);
-    build_order_payload_with_spec(req, product, &spec)
+    build_order_payload_with_spec(req, &spec)
 }
 
 /// Build the SmartAPI `placeOrder` JSON payload validated against `spec`.
 pub fn build_order_payload_with_spec(
     req: &OrderRequest,
-    product: Product,
     spec: &InstrumentSpec,
 ) -> Result<Value, BrokerError> {
     let validated = ValidatedOrder::validate(req.clone(), spec)?;
-    build_validated_order_payload(&validated, product)
+    build_validated_order_payload(&validated)
 }
 
-fn build_validated_order_payload(
-    validated: &ValidatedOrder,
-    product: Product,
-) -> Result<Value, BrokerError> {
+fn build_validated_order_payload(validated: &ValidatedOrder) -> Result<Value, BrokerError> {
     let req = validated.as_request();
     let quantity = validated.quantity_u32();
     let ordertype = order_type_token(&req.order_type);
@@ -135,7 +131,7 @@ fn build_validated_order_payload(
         "exchange": req.instrument.exchange().as_str(),
         "transactiontype": transactiontype,
         "ordertype": ordertype,
-        "producttype": product.require_token("angelone")?,
+        "producttype": req.product.require_token("angelone")?,
         "quantity": quantity,
         "price": price,
         "triggerprice": triggerprice,
@@ -304,7 +300,6 @@ pub struct AngelOneExecutor {
     client_code: String,
     api_key: String,
     expires_at: DateTime<Utc>,
-    default_product: Product,
 }
 
 impl std::fmt::Debug for AngelOneExecutor {
@@ -319,7 +314,6 @@ impl std::fmt::Debug for AngelOneExecutor {
             .field("client_code", &self.client_code)
             .field("api_key", &self.api_key)
             .field("expires_at", &self.expires_at)
-            .field("default_product", &self.default_product)
             .finish()
     }
 }
@@ -356,7 +350,6 @@ impl AngelOneExecutor {
             client_code: client_code.into(),
             api_key: api_key.into(),
             expires_at: tokens.expires_at,
-            default_product: Product::Delivery,
         }
     }
 
@@ -379,7 +372,6 @@ impl AngelOneExecutor {
             client_code: client_code.into(),
             api_key: api_key.into(),
             expires_at: Utc::now(),
-            default_product: Product::Delivery,
         }
     }
 
@@ -395,13 +387,6 @@ impl AngelOneExecutor {
             .timeout(timeout)
             .build()
             .expect("reqwest client builds without a TLS backend failure");
-        self
-    }
-
-    /// Override the product type used for orders that carry no product
-    /// attribution (defaults to [`Product::Delivery`]).
-    pub fn with_default_product(mut self, product: Product) -> Self {
-        self.default_product = product;
         self
     }
 
@@ -665,7 +650,7 @@ impl BrokerExecutor for AngelOneExecutor {
     }
 
     async fn place_validated_order(&self, order: ValidatedOrder) -> Result<OrderAck, BrokerError> {
-        let payload = build_validated_order_payload(&order, self.default_product)?;
+        let payload = build_validated_order_payload(&order)?;
         let req = order.into_inner();
         let data = self
             .call_with_idempotency(
@@ -758,7 +743,8 @@ impl BrokerExecutor for AngelOneExecutor {
             None => Price::ZERO,
         };
         let quantity = new_quantity.unwrap_or(current.quantity);
-        let product = current.product.unwrap_or(self.default_product);
+        // Order without a product: Delivery (core plan 0009).
+        let product = current.product.unwrap_or(Product::Delivery);
         let symboltoken = current
             .instrument
             .token()

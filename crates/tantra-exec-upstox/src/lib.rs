@@ -52,8 +52,6 @@ pub struct UpstoxExecutor {
     pub access_token: tantra_core::SecretString,
     /// Base URL (configurable for testing)
     pub base_url: String,
-    /// Default product used when an order carries no explicit taxonomy choice
-    pub product: Product,
     token_provider: Arc<dyn TokenProvider>,
     instrument_specs: HashMap<InstrumentId, InstrumentSpec>,
     client: reqwest::Client,
@@ -65,7 +63,6 @@ impl std::fmt::Debug for UpstoxExecutor {
             .field("api_key", &self.api_key)
             .field("access_token", &"[REDACTED]")
             .field("base_url", &self.base_url)
-            .field("product", &self.product)
             .finish()
     }
 }
@@ -94,7 +91,6 @@ impl UpstoxExecutor {
             api_key: api_key.into(),
             access_token: tantra_core::SecretString::new(tok),
             base_url: base_url.into(),
-            product: Product::Delivery,
             token_provider: provider,
             instrument_specs: HashMap::new(),
             client: reqwest::Client::builder()
@@ -122,7 +118,6 @@ impl UpstoxExecutor {
             api_key: api_key.into(),
             access_token: tantra_core::SecretString::new(""),
             base_url: base_url.into(),
-            product: Product::Delivery,
             token_provider,
             instrument_specs: HashMap::new(),
             client: reqwest::Client::builder()
@@ -130,12 +125,6 @@ impl UpstoxExecutor {
                 .build()
                 .expect("reqwest client builds without a TLS backend failure"),
         }
-    }
-
-    /// Override the default product taxonomy for orders placed through this adapter.
-    pub fn with_product(mut self, product: Product) -> Self {
-        self.product = product;
-        self
     }
 
     /// Register an explicit [`InstrumentSpec`] (tick size + lot size) for validation.
@@ -180,27 +169,22 @@ impl UpstoxExecutor {
     ///
     /// `price` and `trigger_price` serialize as exact strings carrying scale 2
     /// (paise); `quantity` is a validated integral u32. No f64 anywhere.
-    pub fn build_order_payload(
-        req: &OrderRequest,
-        product: Product,
-    ) -> Result<UpstoxOrderPayload, BrokerError> {
+    pub fn build_order_payload(req: &OrderRequest) -> Result<UpstoxOrderPayload, BrokerError> {
         let spec = InstrumentSpec::default_for(&req.instrument);
-        Self::build_order_payload_with_spec(req, product, &spec)
+        Self::build_order_payload_with_spec(req, &spec)
     }
 
     /// Build the Upstox v2 order placement JSON payload validated against `spec`.
     pub fn build_order_payload_with_spec(
         req: &OrderRequest,
-        product: Product,
         spec: &InstrumentSpec,
     ) -> Result<UpstoxOrderPayload, BrokerError> {
         let validated = ValidatedOrder::validate(req.clone(), spec)?;
-        Self::build_validated_order_payload(&validated, product)
+        Self::build_validated_order_payload(&validated)
     }
 
     fn build_validated_order_payload(
         validated: &ValidatedOrder,
-        product: Product,
     ) -> Result<UpstoxOrderPayload, BrokerError> {
         let req = validated.as_request();
         let quantity_int = validated.quantity_u32();
@@ -242,7 +226,7 @@ impl UpstoxExecutor {
 
         Ok(UpstoxOrderPayload {
             quantity: quantity_int,
-            product: product.require_token("upstox")?.to_string(),
+            product: req.product.require_token("upstox")?.to_string(),
             validity: validity.to_string(),
             price: match price {
                 Some(p) => Some(format_fixed_exact(p.value(), 2)?),
@@ -683,7 +667,7 @@ impl BrokerExecutor for UpstoxExecutor {
     }
 
     async fn place_validated_order(&self, order: ValidatedOrder) -> Result<OrderAck, BrokerError> {
-        let payload = Self::build_validated_order_payload(&order, self.product)?;
+        let payload = Self::build_validated_order_payload(&order)?;
         let req = order.into_inner();
         let body = self
             .request_upstox_traced(
@@ -739,7 +723,8 @@ impl BrokerExecutor for UpstoxExecutor {
             })?,
             product: match current.product.clone() {
                 Some(p) => p,
-                None => self.product.require_token("upstox")?.to_string(),
+                // Order history without a product: Delivery (core plan 0009).
+                None => Product::Delivery.require_token("upstox")?.to_string(),
             },
             validity: "DAY".to_string(),
             price: Some(match new_price {
@@ -885,7 +870,7 @@ impl BrokerExecutor for UpstoxExecutor {
                         .product
                         .as_deref()
                         .and_then(Product::from_upstox)
-                        .unwrap_or(self.product),
+                        .unwrap_or(Product::Delivery),
                     side,
                     quantity,
                     average_price,

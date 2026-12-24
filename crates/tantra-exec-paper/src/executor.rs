@@ -246,7 +246,7 @@ impl BrokerExecutor for PaperExchangeExecutor {
                 price: working.order_type.limit_price(),
                 trigger_price: working.order_type.trigger_price(),
                 status: map_state(working.state),
-                product: Some(Product::Delivery),
+                product: Some(working.product),
                 timestamp: working.submitted_ts,
             });
         }

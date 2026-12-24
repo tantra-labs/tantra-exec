@@ -30,7 +30,7 @@ use tantra_core::{
 };
 use tantra_exec_auth::{AuthError, SessionTokens, TokenProvider};
 use tantra_exec_core::{
-    BrokerError, BrokerExecutionEvent, BrokerExecutor, ExecutionStream, InstrumentSpec, Product,
+    BrokerError, BrokerExecutionEvent, BrokerExecutor, ExecutionStream, InstrumentSpec,
     ValidatedOrder,
 };
 use tantra_exec_upstox::{
@@ -333,7 +333,7 @@ async fn ws_handshake_401_invalidates_and_midstream_reconnect_picks_rotated_toke
 fn gtc_fails_closed_and_bad_algo_id_and_spec_are_rejected() {
     let mut gtc = sample_order();
     gtc.tif = TimeInForce::Gtc;
-    let err = UpstoxExecutor::build_order_payload(&gtc, Product::Delivery).unwrap_err();
+    let err = UpstoxExecutor::build_order_payload(&gtc).unwrap_err();
     assert!(matches!(err, BrokerError::InvalidRequest(_)));
     assert!(err.to_string().contains("Gtc"));
 
@@ -346,14 +346,12 @@ fn gtc_fails_closed_and_bad_algo_id_and_spec_are_rejected() {
             Quantity::from_u64(1),
             bad,
         );
-        let err = UpstoxExecutor::build_order_payload(&req, Product::Delivery).unwrap_err();
+        let err = UpstoxExecutor::build_order_payload(&req).unwrap_err();
         assert!(matches!(err, BrokerError::InvalidRequest(_)));
     }
 
     let spec = InstrumentSpec::new(Decimal::new(10, 2), 15).unwrap();
-    let err =
-        UpstoxExecutor::build_order_payload_with_spec(&sample_order(), Product::Delivery, &spec)
-            .unwrap_err();
+    let err = UpstoxExecutor::build_order_payload_with_spec(&sample_order(), &spec).unwrap_err();
     assert!(matches!(err, BrokerError::InvalidRequest(_)));
     assert!(err.to_string().contains("lot size"));
 }

@@ -31,7 +31,7 @@ use tantra_core::{
 };
 use tantra_exec_auth::{AuthError, SessionTokens, TokenProvider};
 use tantra_exec_core::{
-    BrokerError, BrokerExecutionEvent, BrokerExecutor, ExecutionStream, InstrumentSpec, Product,
+    BrokerError, BrokerExecutionEvent, BrokerExecutor, ExecutionStream, InstrumentSpec,
     ValidatedOrder,
 };
 use tantra_exec_zerodha::{
@@ -413,7 +413,7 @@ fn negative_algo_id_and_custom_instrument_spec_validation() {
             Quantity::from_u64(1),
             bad,
         );
-        let err = ZerodhaExecutor::build_order_payload(&req, Product::Delivery).unwrap_err();
+        let err = ZerodhaExecutor::build_order_payload(&req).unwrap_err();
         assert!(
             matches!(err, BrokerError::InvalidRequest(_)),
             "expected InvalidRequest for algo_id {bad:?}, got {err:?}"
@@ -423,9 +423,7 @@ fn negative_algo_id_and_custom_instrument_spec_validation() {
     let spec = InstrumentSpec::new(Decimal::new(10, 2), 25).unwrap();
     let mut bad_lot = sample_order();
     bad_lot.quantity = Quantity::from_u64(10);
-    let err =
-        ZerodhaExecutor::build_order_payload_with_spec(&bad_lot, Product::Delivery, &spec, None)
-            .unwrap_err();
+    let err = ZerodhaExecutor::build_order_payload_with_spec(&bad_lot, &spec, None).unwrap_err();
     assert!(matches!(err, BrokerError::InvalidRequest(_)));
     assert!(err.to_string().contains("lot size"));
 }

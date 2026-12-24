@@ -64,8 +64,6 @@ pub struct ZerodhaExecutor {
     pub access_token: tantra_core::SecretString,
     /// Base URL (configurable for testing)
     pub base_url: String,
-    /// Default product used when an order carries no explicit taxonomy choice
-    pub product: Product,
     /// Explicit TTL in minutes required when submitting `TimeInForce::Gtc` as Kite `TTL`
     pub validity_ttl_minutes: Option<u32>,
     token_provider: Arc<dyn TokenProvider>,
@@ -79,7 +77,6 @@ impl std::fmt::Debug for ZerodhaExecutor {
             .field("api_key", &self.api_key)
             .field("access_token", &"[REDACTED]")
             .field("base_url", &self.base_url)
-            .field("product", &self.product)
             .field("validity_ttl_minutes", &self.validity_ttl_minutes)
             .finish()
     }
@@ -109,7 +106,6 @@ impl ZerodhaExecutor {
             api_key: api_key.into(),
             access_token: tantra_core::SecretString::new(tok),
             base_url: base_url.into(),
-            product: Product::Delivery,
             validity_ttl_minutes: None,
             token_provider: provider,
             instrument_specs: HashMap::new(),
@@ -138,7 +134,6 @@ impl ZerodhaExecutor {
             api_key: api_key.into(),
             access_token: tantra_core::SecretString::new(""),
             base_url: base_url.into(),
-            product: Product::Delivery,
             validity_ttl_minutes: None,
             token_provider,
             instrument_specs: HashMap::new(),
@@ -147,12 +142,6 @@ impl ZerodhaExecutor {
                 .build()
                 .expect("reqwest client builds without a TLS backend failure"),
         }
-    }
-
-    /// Override the default product taxonomy for orders placed through this adapter.
-    pub fn with_product(mut self, product: Product) -> Self {
-        self.product = product;
-        self
     }
 
     /// Configure explicit Kite `TTL` validity duration in minutes so `TimeInForce::Gtc`
@@ -210,26 +199,23 @@ impl ZerodhaExecutor {
     /// the default [`InstrumentSpec`] for the exchange.
     pub fn build_order_payload(
         req: &OrderRequest,
-        product: Product,
     ) -> Result<HashMap<&'static str, String>, BrokerError> {
         let spec = InstrumentSpec::default_for(&req.instrument);
-        Self::build_order_payload_with_spec(req, product, &spec, None)
+        Self::build_order_payload_with_spec(req, &spec, None)
     }
 
     /// Convert canonical [`OrderRequest`] into a validated Zerodha form payload.
     pub fn build_order_payload_with_spec(
         req: &OrderRequest,
-        product: Product,
         spec: &InstrumentSpec,
         validity_ttl_minutes: Option<u32>,
     ) -> Result<HashMap<&'static str, String>, BrokerError> {
         let validated = ValidatedOrder::validate(req.clone(), spec)?;
-        Self::build_validated_order_payload(&validated, product, validity_ttl_minutes)
+        Self::build_validated_order_payload(&validated, validity_ttl_minutes)
     }
 
     fn build_validated_order_payload(
         validated: &ValidatedOrder,
-        product: Product,
         validity_ttl_minutes: Option<u32>,
     ) -> Result<HashMap<&'static str, String>, BrokerError> {
         let req = validated.as_request();
@@ -264,7 +250,7 @@ impl ZerodhaExecutor {
         }
 
         form.insert("quantity", quantity.to_string());
-        form.insert("product", product.require_token("zerodha")?.to_string());
+        form.insert("product", req.product.require_token("zerodha")?.to_string());
 
         match req.tif {
             TimeInForce::Day => {
@@ -291,10 +277,7 @@ impl ZerodhaExecutor {
 
     /// Build the Kite `/margins/basket` JSON body: one object per order with
     /// exact decimal prices (never routed through floating point).
-    pub fn build_basket_margin_body(
-        orders: &[OrderRequest],
-        product: Product,
-    ) -> Result<String, BrokerError> {
+    pub fn build_basket_margin_body(orders: &[OrderRequest]) -> Result<String, BrokerError> {
         if orders.is_empty() {
             return Err(BrokerError::InvalidRequest(
                 "basket margin needs at least one order".into(),
@@ -305,7 +288,7 @@ impl ZerodhaExecutor {
         }
         let mut parts = Vec::with_capacity(orders.len());
         for o in orders {
-            let f = Self::build_order_payload(o, product)?;
+            let f = Self::build_order_payload(o)?;
             let get = |k: &str| f.get(k).cloned().unwrap_or_default();
             let num = |k: &str| f.get(k).cloned().unwrap_or_else(|| "0".to_string());
             parts.push(format!(
@@ -548,8 +531,7 @@ impl BrokerExecutor for ZerodhaExecutor {
     }
 
     async fn place_validated_order(&self, order: ValidatedOrder) -> Result<OrderAck, BrokerError> {
-        let form =
-            Self::build_validated_order_payload(&order, self.product, self.validity_ttl_minutes)?;
+        let form = Self::build_validated_order_payload(&order, self.validity_ttl_minutes)?;
         let req = order.into_inner();
         let value = self
             .request_kite_traced(
@@ -811,7 +793,7 @@ impl BrokerExecutor for ZerodhaExecutor {
         &self,
         orders: &[OrderRequest],
     ) -> Result<BasketMarginEstimate, BrokerError> {
-        let body = Self::build_basket_margin_body(orders, self.product)?;
+        let body = Self::build_basket_margin_body(orders)?;
         let value = self
             .request_kite(
                 Method::POST,
@@ -865,7 +847,6 @@ impl IcebergOrderExecutor for ZerodhaExecutor {
         let spec = self.spec_for(&parent.instrument);
         let form = Self::build_iceberg_payload_with_spec(
             &parent,
-            self.product,
             display_quantity,
             &spec,
             self.validity_ttl_minutes,
@@ -907,22 +888,19 @@ enum KiteBody {
 impl ZerodhaExecutor {
     pub fn build_iceberg_payload(
         req: &OrderRequest,
-        product: Product,
         display_quantity: Quantity,
     ) -> Result<HashMap<&'static str, String>, BrokerError> {
         let spec = InstrumentSpec::default_for(&req.instrument);
-        Self::build_iceberg_payload_with_spec(req, product, display_quantity, &spec, None)
+        Self::build_iceberg_payload_with_spec(req, display_quantity, &spec, None)
     }
 
     pub fn build_iceberg_payload_with_spec(
         req: &OrderRequest,
-        product: Product,
         display_quantity: Quantity,
         spec: &InstrumentSpec,
         validity_ttl_minutes: Option<u32>,
     ) -> Result<HashMap<&'static str, String>, BrokerError> {
-        let mut form =
-            Self::build_order_payload_with_spec(req, product, spec, validity_ttl_minutes)?;
+        let mut form = Self::build_order_payload_with_spec(req, spec, validity_ttl_minutes)?;
         let legs = tantra_exec_core::validate_native_legs(req.quantity, display_quantity)?;
         form.insert("iceberg_legs", legs.to_string());
         form.insert(

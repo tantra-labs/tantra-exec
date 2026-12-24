@@ -863,3 +863,33 @@ async fn trades_with_the_same_time_are_ordered_by_trade_id() {
     assert_eq!(f.price.value(), dec(11));
     assert_eq!(f.fill_id, "E9:20");
 }
+
+#[tokio::test]
+async fn recovered_fill_takes_the_broker_records_product() {
+    // Core plan 0009: a recovered fill carries the product the broker order
+    // record reports (MIS / I / INTRADAY all map to `Product::Intraday`).
+    let cid = Uuid::new_v4();
+    let mut s = snap("P", Some(cid), 10, Some("50"), OrderStatus::PartiallyFilled);
+    s.product = Some(tantra_core::Product::Intraday);
+    let (mut rs, _e, _s, _) = mk(vec![vec![s]]);
+    match rs.next_sourced().await.unwrap().event {
+        BrokerExecutionEvent::Fill(f) => assert_eq!(f.product, tantra_core::Product::Intraday),
+        other => panic!("expected fill, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn recovered_fill_without_a_product_defaults_to_delivery() {
+    let cid = Uuid::new_v4();
+    let (mut rs, _e, _s, _) = mk(vec![vec![snap(
+        "Q",
+        Some(cid),
+        10,
+        Some("50"),
+        OrderStatus::PartiallyFilled,
+    )]]);
+    match rs.next_sourced().await.unwrap().event {
+        BrokerExecutionEvent::Fill(f) => assert_eq!(f.product, tantra_core::Product::Delivery),
+        other => panic!("expected fill, got {other:?}"),
+    }
+}

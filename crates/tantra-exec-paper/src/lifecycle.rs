@@ -41,6 +41,8 @@ pub struct WorkingOrder {
     pub order_type: OrderType,
     /// Time in force.
     pub tif: TimeInForce,
+    /// Product the order was submitted under (carried onto its fills).
+    pub product: tantra_core::Product,
     /// Original order quantity.
     pub original_qty: Quantity,
     /// Quantity still outstanding.

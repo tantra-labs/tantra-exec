@@ -3,7 +3,8 @@
 use chrono::Utc;
 use rust_decimal_macros::dec;
 use tantra_core::{
-    Exchange, InstrumentId, OrderRequest, OrderSide, OrderStatus, OrderType, Price, Quantity, Tick,
+    Exchange, InstrumentId, OrderRequest, OrderSide, OrderStatus, OrderType, Price, Product,
+    Quantity, Tick,
 };
 use tantra_exec_core::{BrokerError, BrokerExecutor, PositionSide};
 use tantra_exec_paper::{PaperExchange, PaperExchangeExecutor};
@@ -142,4 +143,17 @@ async fn modify_order_updates_and_acknowledges() {
     assert_eq!(book.len(), 1);
     assert_eq!(book[0].price, Some(Price::try_new(dec!(95)).unwrap()));
     assert_eq!(book[0].status, OrderStatus::New);
+}
+
+#[tokio::test]
+async fn fill_carries_the_orders_product() {
+    // Core plan 0009: the simulator copies `order.product` onto each fill.
+    let exec = PaperExchangeExecutor::new(seeded_exchange());
+    let req = order(OrderSide::Sell, OrderType::Market, 50, 8).with_product(Product::Intraday);
+    exec.place_order(req).await.unwrap();
+
+    let exchange = exec.exchange();
+    let guard = exchange.lock().unwrap();
+    assert_eq!(guard.fills().len(), 1);
+    assert_eq!(guard.fills()[0].product, Product::Intraday);
 }

@@ -24,7 +24,7 @@ fn payload_uses_exact_decimal_strings_never_f64_and_carries_idempotent_tag() {
         "algo-upstox",
     );
 
-    let payload = UpstoxExecutor::build_order_payload(&req, Product::Delivery).unwrap();
+    let payload = UpstoxExecutor::build_order_payload(&req).unwrap();
     assert_eq!(payload.transaction_type, "SELL");
     assert_eq!(payload.order_type, "LIMIT");
     assert_eq!(payload.quantity, 5);
@@ -69,7 +69,8 @@ fn payload_product_taxonomy_full_mapping() {
         (Product::Normal, "M"),
         (Product::Mtf, "MTF"),
     ] {
-        let payload = UpstoxExecutor::build_order_payload(&req, product).unwrap();
+        let payload =
+            UpstoxExecutor::build_order_payload(&req.clone().with_product(product)).unwrap();
         assert_eq!(payload.product, token);
     }
 }
@@ -84,7 +85,8 @@ fn payload_market_order_has_no_price_trigger() {
         Quantity::from_u64(10),
         "algo-mkt",
     );
-    let payload = UpstoxExecutor::build_order_payload(&req, Product::Intraday).unwrap();
+    let payload =
+        UpstoxExecutor::build_order_payload(&req.clone().with_product(Product::Intraday)).unwrap();
     assert!(payload.price.is_none());
     assert!(payload.trigger_price.is_none());
 }
@@ -99,7 +101,8 @@ fn payload_stop_loss_carries_exact_trigger() {
         Quantity::from_u64(3),
         "algo-stop",
     );
-    let payload = UpstoxExecutor::build_order_payload(&req, Product::Normal).unwrap();
+    let payload =
+        UpstoxExecutor::build_order_payload(&req.clone().with_product(Product::Normal)).unwrap();
     assert_eq!(payload.order_type, "SL-M");
     assert_eq!(payload.trigger_price, Some("1625.85".to_string()));
     assert_eq!(payload.product, "M");
@@ -115,7 +118,8 @@ fn payload_rejects_fractional_quantity() {
         Quantity::try_new(rust_decimal::Decimal::from_str_exact("10.5").unwrap()).unwrap(),
         "algo-x",
     );
-    let err = UpstoxExecutor::build_order_payload(&req, Product::Intraday).unwrap_err();
+    let err = UpstoxExecutor::build_order_payload(&req.clone().with_product(Product::Intraday))
+        .unwrap_err();
     assert!(matches!(err, BrokerError::InvalidRequest(_)));
 }
 
@@ -131,7 +135,26 @@ fn legacy_f64_fields_are_gone() {
         Quantity::from_u64(2),
         "algo-y",
     );
-    let payload = UpstoxExecutor::build_order_payload(&req, Product::Delivery).unwrap();
+    let payload = UpstoxExecutor::build_order_payload(&req).unwrap();
     let UpstoxOrderPayload { price, .. } = payload;
     assert_eq!(price, Some("79999.95".to_string()));
+}
+
+#[test]
+fn order_product_selects_the_wire_code_and_unsupported_is_refused() {
+    // Core plan 0009: the order's own product is sent; no substitution.
+    let base = OrderRequest::with_id(
+        tantra_core::uuid::Uuid::from_u128(9),
+        InstrumentId::try_new(Exchange::Nse, "TCS").unwrap(),
+        OrderSide::Buy,
+        OrderType::Market,
+        Quantity::from_u64(10),
+        "algo-x",
+    );
+    let sent =
+        UpstoxExecutor::build_order_payload(&base.clone().with_product(Product::Intraday)).unwrap();
+    assert_eq!(sent.product, "I");
+    let err =
+        UpstoxExecutor::build_order_payload(&base.with_product(Product::CoverOrder)).unwrap_err();
+    assert!(!matches!(err, BrokerError::Transport(_)), "{err:?}");
 }

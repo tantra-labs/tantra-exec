@@ -42,7 +42,7 @@ fn market_order_payload() {
         Quantity::from_u64(25),
         "ALGO-1",
     );
-    let payload = build_order_payload(&req, Product::Delivery).unwrap();
+    let payload = build_order_payload(&req).unwrap();
     assert_eq!(payload["variety"], "NORMAL");
     assert_eq!(payload["tradingsymbol"], "RELIANCE");
     assert_eq!(payload["symboltoken"], "2885");
@@ -68,7 +68,7 @@ fn market_order_payload() {
 #[test]
 fn limit_order_payload_exact_price() {
     let order = request(OrderType::Limit(Price::from_rupees("1450.50").unwrap()));
-    let payload = build_order_payload(&order, Product::Delivery).unwrap();
+    let payload = build_order_payload(&order).unwrap();
     assert_eq!(payload["ordertype"], "LIMIT");
     // Exact 2-scale decimal string — never a float.
     assert_eq!(payload["price"], "1450.50");
@@ -78,7 +78,7 @@ fn limit_order_payload_exact_price() {
 #[test]
 fn stop_loss_payload_exact_trigger() {
     let order = request(OrderType::StopLoss(Price::from_rupees("1440.25").unwrap()));
-    let payload = build_order_payload(&order, Product::Intraday).unwrap();
+    let payload = build_order_payload(&order.clone().with_product(Product::Intraday)).unwrap();
     assert_eq!(payload["ordertype"], "STOPLOSS_MARKET");
     assert_eq!(payload["price"], "0.00");
     assert_eq!(payload["triggerprice"], "1440.25");
@@ -91,7 +91,7 @@ fn stop_limit_payload_exact_trigger_and_limit() {
         trigger: Price::from_rupees("1440.25").unwrap(),
         limit: Price::from_rupees("1451.00").unwrap(),
     });
-    let payload = build_order_payload(&order, Product::Delivery).unwrap();
+    let payload = build_order_payload(&order).unwrap();
     assert_eq!(payload["ordertype"], "STOPLOSS_LIMIT");
     assert_eq!(payload["price"], "1451.00");
     assert_eq!(payload["triggerprice"], "1440.25");
@@ -102,7 +102,7 @@ fn sell_side_and_ioc_duration() {
     let mut order = request(OrderType::Limit(Price::from_rupees("100.00").unwrap()));
     order.side = OrderSide::Sell;
     order.tif = TimeInForce::Ioc;
-    let payload = build_order_payload(&order, Product::Mtf).unwrap();
+    let payload = build_order_payload(&order.clone().with_product(Product::Mtf)).unwrap();
     assert_eq!(payload["transactiontype"], "SELL");
     assert_eq!(payload["duration"], "IOC");
     assert_eq!(payload["producttype"], "MTF");
@@ -120,9 +120,22 @@ fn symboltoken_falls_back_to_symbol_and_always_tags_client_order_id() {
         "ALGO-FALLBACK",
     );
     let cid = order.client_order_id.as_uuid();
-    let payload = build_order_payload(&order, Product::Delivery).unwrap();
+    let payload = build_order_payload(&order).unwrap();
     assert_eq!(payload["symboltoken"], "NIFTY24DEC24000CE");
     // Carries client_order_id tag for idempotent reconciliation.
     let wire_tag = payload.get("tag").and_then(|v| v.as_str()).unwrap();
     assert!(DecodedOrderTag::decode(wire_tag).unwrap().matches(cid));
+}
+
+#[test]
+fn order_product_selects_the_wire_code_and_unsupported_is_refused() {
+    // Core plan 0009: the order's own product is sent; no substitution.
+    let base = request(OrderType::Market);
+    let sent = build_order_payload(&base.clone().with_product(Product::Intraday)).unwrap();
+    assert_eq!(sent["producttype"], "INTRADAY");
+    let err = build_order_payload(&base.with_product(Product::CoverOrder)).unwrap_err();
+    assert!(
+        !matches!(err, tantra_exec_core::BrokerError::Transport(_)),
+        "{err:?}"
+    );
 }

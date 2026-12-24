@@ -367,6 +367,14 @@ impl UpstoxOrderStream {
                     fee: Money::zero_inr(),
                     fee_breakdown: None,
                     trace_context: None,
+                    // Product from the feed update; Delivery when absent (core plan 0009).
+                    product: update
+                        .product
+                        .as_deref()
+                        .and_then(
+                            <tantra_core::Product as tantra_exec_core::ProductCodes>::from_upstox,
+                        )
+                        .unwrap_or(tantra_core::Product::Delivery),
                 }))
             }
             "REJECTED" => {

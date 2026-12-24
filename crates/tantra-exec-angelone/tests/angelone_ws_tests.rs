@@ -394,3 +394,20 @@ async fn fill_without_any_price_is_dropped_not_zero_priced() {
         "fill with no price must not be fabricated: {next:?}"
     );
 }
+
+#[tokio::test]
+async fn fill_takes_the_feed_updates_product() {
+    // Core plan 0009: DELIVERY -> Delivery, INTRADAY -> Intraday.
+    for (code, expected) in [
+        ("DELIVERY", tantra_core::Product::Delivery),
+        ("INTRADAY", tantra_core::Product::Intraday),
+    ] {
+        let (tx, mut stream) = stream();
+        let frame = fill_frame("110000001", "complete", "25").replace("DELIVERY", code);
+        tx.send(frame).await.unwrap();
+        match stream.next_event().await.unwrap() {
+            BrokerExecutionEvent::Fill(fill) => assert_eq!(fill.product, expected),
+            other => panic!("expected Fill, got {other:?}"),
+        }
+    }
+}

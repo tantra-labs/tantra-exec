@@ -44,8 +44,7 @@ async fn place_order_posts_exact_json_payload() {
         )
         .with_state(logged.clone());
     let base = spawn_mock(app).await;
-    let executor =
-        UpstoxExecutor::with_base_url("k", "tok-1", &base).with_product(Product::Intraday);
+    let executor = UpstoxExecutor::with_base_url("k", "tok-1", &base);
 
     let req = OrderRequest::with_id(
         tantra_core::uuid::Uuid::from_u128(1),
@@ -59,7 +58,8 @@ async fn place_order_posts_exact_json_payload() {
         },
         Quantity::from_u64(10),
         "algo-m2",
-    );
+    )
+    .with_product(Product::Intraday);
     let expected_tag = OrderTag::from_request(&req).wire_tag_full();
     let ack = executor.place_order(req).await.expect("ack");
     assert_eq!(ack.order_id, "240212000000081");

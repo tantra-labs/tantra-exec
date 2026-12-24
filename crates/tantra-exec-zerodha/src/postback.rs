@@ -290,6 +290,14 @@ fn postback_to_event(
                 fee: Money::zero_inr(),
                 fee_breakdown: None,
                 trace_context: None,
+                // Product from the broker update; Delivery when absent (core plan 0009).
+                product: pb
+                    .product
+                    .as_deref()
+                    .and_then(
+                        <tantra_core::Product as tantra_exec_core::ProductCodes>::from_zerodha,
+                    )
+                    .unwrap_or(tantra_core::Product::Delivery),
             }))
         }
         "REJECTED" => {

@@ -290,6 +290,9 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
                             fee: Money::zero_inr(),
                             fee_breakdown: None,
                             trace_context: None,
+                            // The broker order record's product; Delivery when it
+                            // reports none (core plan 0009).
+                            product: snap.product.unwrap_or(tantra_core::Product::Delivery),
                         };
                     // Exact path: one fill per trade beyond the known quantity.
                     let mut exact: Vec<FillReport> = Vec::new();

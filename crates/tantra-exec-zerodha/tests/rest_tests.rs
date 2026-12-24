@@ -52,8 +52,7 @@ async fn place_order_posts_exact_form_and_maps_ack() {
         )
         .with_state(logged.clone());
     let base = spawn_mock(app).await;
-    let executor =
-        ZerodhaExecutor::with_base_url("key-1", "tok-1", &base).with_product(Product::Intraday);
+    let executor = ZerodhaExecutor::with_base_url("key-1", "tok-1", &base);
 
     let req = OrderRequest::with_id(
         tantra_core::uuid::Uuid::from_u128(1),
@@ -62,7 +61,8 @@ async fn place_order_posts_exact_form_and_maps_ack() {
         OrderType::Limit(Price::from_rupees("2500.5").unwrap()),
         Quantity::from_u64(10),
         "algo-m2",
-    );
+    )
+    .with_product(Product::Intraday);
     let expected_tag = OrderTag::from_request(&req).wire_tag_20();
     let ack = executor.place_order(req).await.expect("ack");
     assert_eq!(ack.order_id, "220119000332528");

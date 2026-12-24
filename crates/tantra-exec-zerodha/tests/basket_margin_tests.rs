@@ -78,8 +78,16 @@ async fn bull_call_spread_margin() {
         "initial":{"total":129000.5},"final":{"total":9500.25},
         "orders":[{"total":9000},{"total":120000.5}]}});
     let (base, cap) = mock_with(reply, StatusCode::OK).await;
-    let ex = ZerodhaExecutor::with_base_url("k", "t", base).with_product(Product::Normal);
-    let est = ex.estimate_basket_margin(&spread()).await.unwrap();
+    let ex = ZerodhaExecutor::with_base_url("k", "t", base);
+    let est = ex
+        .estimate_basket_margin(
+            &spread()
+                .into_iter()
+                .map(|o| o.with_product(Product::Normal))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
     assert_eq!(est.initial_margin, d("129000.50"));
     assert_eq!(est.final_margin, d("9500.25"));
     assert_eq!(est.per_leg, vec![d("9000"), d("120000.50")]);
@@ -99,7 +107,7 @@ async fn bull_call_spread_margin() {
 #[test]
 fn body_golden_market_and_stop_limit() {
     let market = order("NIFTY26DEC24000CE", OrderSide::Buy, OrderType::Market);
-    let body = ZerodhaExecutor::build_basket_margin_body(&[market], Product::Normal).unwrap();
+    let body = ZerodhaExecutor::build_basket_margin_body(&[market]).unwrap();
     assert!(body.contains("\"price\":0,\"trigger_price\":0"), "{body}");
 
     let sl = order(
@@ -110,7 +118,7 @@ fn body_golden_market_and_stop_limit() {
             limit: Price::from_rupees("98.00").unwrap(),
         },
     );
-    let body = ZerodhaExecutor::build_basket_margin_body(&[sl], Product::Normal).unwrap();
+    let body = ZerodhaExecutor::build_basket_margin_body(&[sl]).unwrap();
     assert!(
         body.contains("\"price\":98.00,\"trigger_price\":99.50"),
         "{body}"

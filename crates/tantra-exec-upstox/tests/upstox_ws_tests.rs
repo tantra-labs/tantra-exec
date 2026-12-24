@@ -322,3 +322,24 @@ async fn fill_without_any_price_is_dropped_not_zero_priced() {
         "fill with no price must not be fabricated: {next:?}"
     );
 }
+
+#[tokio::test]
+async fn fill_takes_the_feed_updates_product() {
+    // Core plan 0009: `D` -> Delivery, `I` -> Intraday.
+    for (code, expected) in [
+        ("D", tantra_core::Product::Delivery),
+        ("I", tantra_core::Product::Intraday),
+    ] {
+        let (tx, rx) = mpsc::channel(WS_FRAME_CHANNEL_CAPACITY);
+        let mut stream = UpstoxOrderStream::new(rx)
+            .with_correlation_store(store_with("240221000010011", uuid::Uuid::new_v4()), "acct");
+        let base: Value = serde_json::from_str(&frame()).unwrap();
+        tx.send(patch(&base, json!({ "product": code })))
+            .await
+            .unwrap();
+        match stream.next_event().await.expect("fill") {
+            BrokerExecutionEvent::Fill(fill) => assert_eq!(fill.product, expected),
+            other => panic!("expected fill, got {other:?}"),
+        }
+    }
+}

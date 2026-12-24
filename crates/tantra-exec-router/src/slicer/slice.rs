@@ -90,6 +90,7 @@ impl SlicePlan {
                 order_type: parent.order_type,
                 quantity: leg.quantity,
                 tif: parent.tif,
+                product: parent.product,
                 algo_id: parent.algo_id.clone(),
                 tag: parent.tag.clone(),
                 client_id: parent.client_id.clone(),

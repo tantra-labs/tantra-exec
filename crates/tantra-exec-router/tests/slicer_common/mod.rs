@@ -233,6 +233,7 @@ pub fn fill_event(order_id: &str, quantity: u64) -> BrokerExecutionEvent {
         fee: Money::zero_inr(),
         fee_breakdown: None,
         trace_context: None,
+        product: tantra_core::Product::Delivery,
     })
 }
 
