@@ -10,7 +10,7 @@ use rust_decimal::Decimal;
 use tokio::sync::Mutex;
 
 use tantra_core::uuid::Uuid;
-use tantra_core::{Exchange, InstrumentId, OrderSide, OrderType, Price, Quantity};
+use tantra_core::{AlgoId, Exchange, InstrumentId, OrderSide, OrderType, Price, Quantity};
 use tantra_exec_core::decimal::{format_fixed_exact, quantity_to_u32_exact};
 use tantra_exec_core::{
     BrokerError, BrokerExecutionEvent, BrokerExecutor, BrokerRateCatalog,
@@ -46,7 +46,7 @@ async fn risk_gated_executor_blocks_rejected_orders() {
     risk_engine.with(|e| {
         e.register_algo_by(
             &tantra_risk::OperatorId::service("test"),
-            "algo-te-core-test",
+            &AlgoId::new("algo-te-core-test"),
             chrono::Utc::now(),
         )
     });
@@ -88,7 +88,7 @@ async fn risk_gated_executor_composes_as_dyn_broker() {
     risk_engine.with(|e| {
         e.register_algo_by(
             &tantra_risk::OperatorId::service("test"),
-            "algo-te-core-test",
+            &AlgoId::new("algo-te-core-test"),
             chrono::Utc::now(),
         )
     });
@@ -703,7 +703,7 @@ fn gated_registered() -> (RiskGatedExecutor<MockBrokerExecutor>, SharedRiskEngin
     engine.with(|e| {
         e.register_algo_by(
             &tantra_risk::OperatorId::service("test"),
-            "algo-te-core-test",
+            &AlgoId::new("algo-te-core-test"),
             chrono::Utc::now(),
         )
     });
@@ -836,7 +836,7 @@ async fn gates_built_from_one_shared_engine_share_halts() {
     engine.with(|e| {
         e.register_algo_by(
             &tantra_risk::OperatorId::service("test"),
-            "algo-te-core-test",
+            &AlgoId::new("algo-te-core-test"),
             chrono::Utc::now(),
         )
     });
@@ -860,7 +860,7 @@ fn gated_with_native_brackets() -> (RiskGatedExecutor<MockBrokerExecutor>, Share
     engine.with(|e| {
         e.register_algo_by(
             &tantra_risk::OperatorId::service("test"),
-            "algo-te-core-test",
+            &AlgoId::new("algo-te-core-test"),
             chrono::Utc::now(),
         )
     });

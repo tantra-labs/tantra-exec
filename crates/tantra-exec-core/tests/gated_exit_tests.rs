@@ -2,7 +2,7 @@
 //! through that only closes what the broker holds.
 
 use rust_decimal::Decimal;
-use tantra_core::{Exchange, InstrumentId, OrderSide, OrderType, Price, Product, Quantity};
+use tantra_core::{AlgoId, Exchange, InstrumentId, OrderSide, OrderType, Price, Product, Quantity};
 use tantra_exec_core::{
     BrokerError, BrokerPosition, MockBrokerExecutor, OrderRequest, PositionSide, RiskGatedExecutor,
 };
@@ -46,7 +46,7 @@ fn halted(
     engine.with(|e| {
         e.register_algo_by(
             &tantra_risk::OperatorId::service("test"),
-            ALGO,
+            &AlgoId::new(ALGO),
             chrono::Utc::now(),
         );
         let mut limits = e.limits().clone();
