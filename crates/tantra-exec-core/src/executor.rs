@@ -593,7 +593,8 @@ impl<E: BrokerExecutor> BrokerExecutor for RiskGatedExecutor<E> {
             instrument,
             new_qty: new_quantity,
             new_price,
-            algo_id,
+            // Registered when the order was placed; the gate checks registration again.
+            algo_id: tantra_core::AlgoId::new(algo_id),
             rationale: None,
         };
         self.risk_engine.with(|engine| {
