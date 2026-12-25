@@ -3,7 +3,7 @@
 //! Secrets are sourced from (in order of security):
 //! 1. The native OS keyring via `keyring-rs` (feature `keyring`)
 //! 2. Environment variables (`TANTRA_{BROKER}_{FIELD}`, optionally `..._FILE`)
-//!    for headless servers; legacy `HONBA_*` names are a deprecated alias
+//!    for headless servers
 //! 3. A read-only mounted-secret directory ([`FileCredentialStore`])
 //! 4. An in-process memory store for deterministic tests
 
@@ -68,11 +68,6 @@ impl BrokerName {
     /// Environment variable prefix, e.g. `TANTRA_ZERODHA_API_KEY`.
     fn env_prefix(self) -> String {
         format!("TANTRA_{}", self.as_str().to_uppercase())
-    }
-
-    /// Deprecated legacy prefix, e.g. `HONBA_ZERODHA_API_KEY`.
-    fn legacy_env_prefix(self) -> String {
-        format!("HONBA_{}", self.as_str().to_uppercase())
     }
 }
 
@@ -195,8 +190,7 @@ pub trait CredentialStore: Send + Sync {
 /// Environment-variable backed credential store.
 ///
 /// Per field the precedence is `TANTRA_{BROKER}_{FIELD}_FILE` (path to a file
-/// holding the value) > `TANTRA_{BROKER}_{FIELD}` > legacy
-/// `HONBA_{BROKER}_{FIELD}` (deprecated alias, logs a warning).
+/// holding the value) > `TANTRA_{BROKER}_{FIELD}`.
 /// Fields: `API_KEY`, `API_SECRET`, `USER_ID`, `PASSWORD`, `TOTP_SEED`,
 /// `TPIN`, `REDIRECT_URI`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -221,11 +215,6 @@ impl EnvCredentialStore {
         }
         let var = format!("{prefix}_{field}");
         if let Some(v) = std::env::var(&var).ok().filter(|v| !v.trim().is_empty()) {
-            return Ok(Some(v));
-        }
-        let legacy = format!("{}_{field}", broker.legacy_env_prefix());
-        if let Some(v) = std::env::var(&legacy).ok().filter(|v| !v.trim().is_empty()) {
-            tracing::warn!(var = %legacy, "deprecated HONBA_* credential variable; rename to TANTRA_*");
             return Ok(Some(v));
         }
         Ok(None)

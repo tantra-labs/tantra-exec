@@ -96,34 +96,15 @@ async fn env_store_loads_full_credential_set() {
 }
 
 #[tokio::test]
-async fn env_store_accepts_legacy_honba_alias() {
+async fn env_store_ignores_removed_honba_alias() {
     let _g = env_lock().lock().await;
+    remove_var("TANTRA_UPSTOX_API_KEY");
     set_var("HONBA_UPSTOX_API_KEY", "legacy-key");
     set_var("HONBA_UPSTOX_USER_ID", "U1");
-    let creds = EnvCredentialStore
-        .load(BrokerName::Upstox)
-        .await
-        .unwrap()
-        .expect("legacy configured");
-    assert_eq!(creds.api_key, "legacy-key");
-    assert_eq!(creds.user_id, "U1");
+    let loaded = EnvCredentialStore.load(BrokerName::Upstox).await.unwrap();
     remove_var("HONBA_UPSTOX_API_KEY");
     remove_var("HONBA_UPSTOX_USER_ID");
-}
-
-#[tokio::test]
-async fn env_store_tantra_wins_over_honba() {
-    let _g = env_lock().lock().await;
-    set_var("HONBA_ZERODHA_API_KEY", "old");
-    set_var("TANTRA_ZERODHA_API_KEY", "new");
-    let creds = EnvCredentialStore
-        .load(BrokerName::Zerodha)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(creds.api_key, "new");
-    remove_var("HONBA_ZERODHA_API_KEY");
-    remove_var("TANTRA_ZERODHA_API_KEY");
+    assert!(loaded.is_none(), "HONBA_* must no longer be read");
 }
 
 #[tokio::test]
@@ -172,7 +153,6 @@ async fn env_store_unreadable_file_var_is_config_error() {
 #[tokio::test]
 async fn env_store_returns_none_when_unset() {
     let _g = env_lock().lock().await;
-    remove_var("HONBA_UPSTOX_API_KEY");
     remove_var("TANTRA_UPSTOX_API_KEY");
     assert!(
         EnvCredentialStore
