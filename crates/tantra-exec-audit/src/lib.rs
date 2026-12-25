@@ -18,6 +18,7 @@ pub mod entry;
 pub mod exporter;
 pub mod hash_chain;
 pub mod journal;
+pub mod sink;
 pub mod system_info;
 
 pub use entry::{AuditEvent, AuditRecord, AuditSpec, SystemMeta, timestamp_rfc3339_us};
@@ -33,3 +34,4 @@ pub use journal::{
     SEBI_RETENTION_DAYS, SEBI_RETENTION_YEARS, SEGMENT_ROTATION, manifest_path_for,
     verify_compaction_manifest,
 };
+pub use sink::{JournalAuditSink, map_audit_event};

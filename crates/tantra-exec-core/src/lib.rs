@@ -18,6 +18,7 @@
 //! - [`decimal`] — exact decimal wire formatting (no floats, ever)
 //! - [`error`] — [`BrokerError`] taxonomy
 
+pub mod audit;
 pub mod bracket;
 pub mod correlation;
 pub mod decimal;
@@ -36,6 +37,7 @@ pub mod types;
 pub mod wire;
 pub mod wiring;
 
+pub use audit::{AuditEvent, AuditSink, AuditSinkError, FanOutAuditSink, RiskBreachEvent};
 pub use bracket::{
     BracketCapabilities, BracketError, BracketEvent, BracketOrderSpec, BracketTicket,
     BracketTracker, FillRecord, StopUpdate, stop_client_order_id,
