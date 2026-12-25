@@ -10,8 +10,6 @@ Per workspace rule `.agents/rules/gap-tracking.md`:
 
 | # | Title | Area |
 |---|---|---|
-| [0020](0020-modify-order-product.md) | Modifying an order sends Delivery as its product (`ModifyRequest` has no product) | `tantra-exec-upstox`, `tantra-exec-angelone`; provider `tantra-core` |
-| [0018](0018-paper-crate-dependency-trim.md) | `tantra-exec-paper` depends on ledger and risk (one import each) | `tantra-exec-paper` |
 
 ## Closed Gaps
 
