@@ -9,7 +9,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use tantra_core::{InstrumentId, OrderSide, Price, TradingCalendar};
-use tantra_risk::RiskRefusal;
 
 /// Square-off result for an order/trade.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,7 +148,7 @@ impl MisSquareOffManager {
         _side: OrderSide,
         _quantity: i64,
         timestamp: DateTime<Utc>,
-    ) -> Result<Option<SquareOffResult>, Box<RiskRefusal>> {
+    ) -> Option<SquareOffResult> {
         // Check if this is a closing order (reduces existing position)
         // If it reduces or eliminates a position, no square-off needed
         // If it increases an open MIS position and we're past square-off time, refuse
@@ -159,11 +158,11 @@ impl MisSquareOffManager {
         if let Some(result) = square_off_result {
             // Square-off is active - refuse new orders that increase MIS position
             // (or force square-off depending on policy)
-            Ok(Some(result))
+            Some(result)
         } else {
             // Update eligibility tracking
             self.mark_eligible(instrument);
-            Ok(None)
+            None
         }
     }
 

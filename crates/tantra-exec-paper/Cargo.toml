@@ -14,7 +14,6 @@ name = "tantra_exec_paper"
 # Canonical tantra-labs shared kernel + risk gate (Decimal-only domain types).
 tantra-core.workspace = true
 tantra-exec-core = { workspace = true, optional = true }
-tantra-risk.workspace = true
 tantra-ledger.workspace = true
 # Exact decimal arithmetic; `rust_decimal_macros` supplies the `dec!` literal
 # macro used by the ported slippage model.
