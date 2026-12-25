@@ -581,3 +581,72 @@ async fn order_book_missing_quantity_or_limit_price_is_error() {
         assert!(r.is_err());
     }
 }
+
+/// Order details with the given `product` (absent when `None`) and a modify route that logs
+/// what it receives.
+async fn modify_with_product(product: Option<&'static str>) -> (Result<(), BrokerError>, Logged) {
+    let logged: Logged = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route(
+            "/order/details/:order_id",
+            get(move |Path(order_id): Path<String>| async move {
+                let mut row = json!({
+                    "order_id": order_id,
+                    "quantity": 10,
+                    "order_type": "LIMIT",
+                    "transaction_type": "BUY",
+                    "price": "1550.00",
+                    "status": "open",
+                    "instrument_token": "NSE_EQ|INE062A00720",
+                    "tradingsymbol": "SBIN-EQ"
+                });
+                if let Some(p) = product {
+                    row["product"] = json!(p);
+                }
+                Json(json!({"status": "success", "data": [row]}))
+            }),
+        )
+        .route(
+            "/order/modify",
+            put(
+                move |State(log): State<Logged>, Json(body): Json<Value>| async move {
+                    log.lock().unwrap().push(("PUT".into(), body.clone()));
+                    Json(json!({"status": "success", "data": {"order_id": body["order_id"]}}))
+                },
+            ),
+        )
+        .with_state(logged.clone());
+    let base = spawn_mock(app).await;
+    let executor = UpstoxExecutor::with_base_url("k", "t", &base);
+    let result = executor
+        .modify_order(
+            "240212000000081",
+            Some(Price::from_rupees("1580.25").unwrap()),
+            None,
+        )
+        .await
+        .map(|_| ());
+    (result, logged)
+}
+
+/// Gap 0020: a price change never turns an intraday order into delivery.
+#[tokio::test]
+async fn modify_keeps_an_intraday_orders_product() {
+    let (result, logged) = modify_with_product(Some("I")).await;
+    result.expect("modify ack");
+    let entries = logged.lock().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].1["product"], "I");
+}
+
+/// Gap 0020: an order history without a product is refused, and nothing is sent.
+#[tokio::test]
+async fn modify_without_a_known_product_is_refused() {
+    let (result, logged) = modify_with_product(None).await;
+    let err = result.unwrap_err();
+    assert!(matches!(err, BrokerError::InvalidRequest(_)), "got {err:?}");
+    assert!(
+        logged.lock().unwrap().is_empty(),
+        "no modify may reach the broker"
+    );
+}

@@ -743,8 +743,13 @@ impl BrokerExecutor for AngelOneExecutor {
             None => Price::ZERO,
         };
         let quantity = new_quantity.unwrap_or(current.quantity);
-        // Order without a product: Delivery (core plan 0009).
-        let product = current.product.unwrap_or(Product::Delivery);
+        // The modify keeps the order's own product; an order the broker reports without one is
+        // refused rather than sent as delivery (gap 0020).
+        let product = current.product.ok_or_else(|| {
+            BrokerError::InvalidRequest(format!(
+                "angelone order {order_id} has no product; refusing to modify it"
+            ))
+        })?;
         let symboltoken = current
             .instrument
             .token()

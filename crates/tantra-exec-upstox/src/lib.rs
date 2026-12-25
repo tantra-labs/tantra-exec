@@ -721,11 +721,13 @@ impl BrokerExecutor for UpstoxExecutor {
                 Some(q) => q.value(),
                 None => quantity_field(&current.quantity, order_id, "quantity")?.value(),
             })?,
-            product: match current.product.clone() {
-                Some(p) => p,
-                // Order history without a product: Delivery (core plan 0009).
-                None => Product::Delivery.require_token("upstox")?.to_string(),
-            },
+            // The modify keeps the order's own product; an order history without one is
+            // refused rather than sent as delivery (gap 0020).
+            product: current.product.clone().ok_or_else(|| {
+                BrokerError::InvalidRequest(format!(
+                    "upstox order {order_id} has no product; refusing to modify it"
+                ))
+            })?,
             validity: "DAY".to_string(),
             price: Some(match new_price {
                 Some(p) => format_fixed_exact(p.value(), 2)?,

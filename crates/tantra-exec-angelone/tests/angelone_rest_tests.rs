@@ -650,3 +650,68 @@ async fn flat_position_with_explicit_zero_quantity_is_valid() {
     .expect("flat position");
     assert_eq!(ok[0].side, PositionSide::Flat);
 }
+
+/// Order book with one LIMIT order of the given row overrides, and a modify route that keeps
+/// the body it receives.
+async fn modify_with_row(
+    overrides: serde_json::Value,
+) -> (
+    Result<tantra_core::OrderAck, BrokerError>,
+    Option<serde_json::Value>,
+) {
+    let seen: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    let sink = seen.clone();
+    let row = order_row(overrides);
+    let app = Router::new()
+        .route(
+            ORDER_BOOK_PATH,
+            axum::routing::get(move || {
+                let row = row.clone();
+                async move { axum::response::Json(envelope(serde_json::json!([row]))) }
+            }),
+        )
+        .route(
+            "/rest/secure/angelbroking/order/v1/modifyOrder",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let sink = sink.clone();
+                async move {
+                    *sink.lock().await = Some(body);
+                    axum::response::Json(envelope(serde_json::json!({
+                        "orderid": "2",
+                        "uniqueorderid": "u2"
+                    })))
+                }
+            }),
+        );
+    let base_url = serve(app).await;
+    let result = executor(&base_url)
+        .modify_order("1", Some(Price::from_rupees("101.00").unwrap()), None)
+        .await;
+    let body = seen.lock().await.clone();
+    (result, body)
+}
+
+/// Gap 0020: a price change never turns an intraday order into delivery.
+#[tokio::test]
+async fn modify_keeps_an_intraday_orders_product() {
+    let (result, body) = modify_with_row(serde_json::json!({
+        "ordertype": "LIMIT", "price": "100.00", "producttype": "INTRADAY"
+    }))
+    .await;
+    result.expect("modify ack");
+    let body = body.expect("modify sent");
+    assert_eq!(body["producttype"], "INTRADAY");
+    assert_eq!(body["price"], "101.00");
+}
+
+/// Gap 0020: an order the broker reports without a product is refused, and nothing is sent.
+#[tokio::test]
+async fn modify_without_a_known_product_is_refused() {
+    let (result, body) = modify_with_row(serde_json::json!({
+        "ordertype": "LIMIT", "price": "100.00", "producttype": null
+    }))
+    .await;
+    let err = result.unwrap_err();
+    assert!(matches!(err, BrokerError::InvalidRequest(_)), "got {err:?}");
+    assert!(body.is_none(), "no modify may reach the broker");
+}
