@@ -1,0 +1,90 @@
+{
+  "broker": "upstox",
+  "side": {
+    "outbound": {
+      "BUY": "BUY",
+      "SELL": "SELL"
+    },
+    "inbound": {
+      "BUY": "BUY",
+      "SELL": "SELL"
+    },
+    "unsupported": ["SHORT", "UNKNOWN"]
+  },
+  "exchange": {
+    "outbound": {
+      "NSE": "NSE_EQ",
+      "BSE": "BSE_EQ",
+      "NFO": "NSE_FO",
+      "MCX": "MCX_FO",
+      "CDS": "NSE_CDS"
+    },
+    "inbound": {
+      "NSE_EQ": "NSE",
+      "NSE": "NSE",
+      "NSE_FO": "NFO",
+      "NSE_CDS": "CDS",
+      "BSE_EQ": "BSE",
+      "BSE": "BSE",
+      "BSE_FO": "BSE",
+      "MCX_FO": "MCX",
+      "MCX": "MCX",
+      "MCX_EQ": "MCX"
+    },
+    "unsupported": ["BFO", "NSE_INDEX"]
+  },
+  "order_type": {
+    "outbound": {
+      "market": "MARKET",
+      "limit": "LIMIT",
+      "stop_loss": "SL-M",
+      "stop_limit": "SL"
+    },
+    "inbound": {
+      "MARKET": "market",
+      "LIMIT": "limit",
+      "SL-M": "stop_loss",
+      "SL": "stop_limit"
+    },
+    "unsupported": ["COVER", "BRACKET", "AMO"]
+  },
+  "product": {
+    "outbound": {
+      "delivery": "D",
+      "intraday": "I",
+      "normal": "M",
+      "mtf": "MTF"
+    },
+    "inbound": {
+      "D": "delivery",
+      "I": "intraday",
+      "M": "normal",
+      "MTF": "mtf"
+    },
+    "unsupported": ["COVER", "BRACKET", "cover_order", "bracket_order", "CNC", "MIS"]
+  },
+  "tif": {
+    "outbound": {
+      "DAY": "DAY",
+      "IOC": "IOC"
+    },
+    "inbound": {
+      "DAY": "DAY",
+      "IOC": "IOC"
+    },
+    "unsupported": ["GTC", "GTD"]
+  },
+  "status": {
+    "inbound": {
+      "COMPLETE": "filled",
+      "FILLED": "filled",
+      "REJECTED": "rejected",
+      "CANCELLED": "cancelled",
+      "OPEN": "new",
+      "NEW": "new",
+      "TRIGGER PENDING": "pending_new",
+      "PUT ORDER REQ RECEIVED": "pending_new"
+    },
+    "unsupported": ["BOGUS_STATUS"]
+  }
+}

@@ -12,12 +12,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rust_decimal::Decimal;
+use tantra_core::ports::FeeSchedulePort;
 use tantra_core::uuid::Uuid;
-use tantra_core::{AlgoId, FillReport, Money, OrderStatus, Price, Quantity};
+use tantra_core::{AlgoId, FeeBreakdown, FillReport, Money, OrderStatus, Price, Quantity};
 
 use crate::correlation::{CorrelationKey, OrderCorrelationStore};
 use crate::error::BrokerError;
 use crate::executor::BrokerExecutor;
+use crate::fees::{FillFeeInput, prorate_breakdown, prorate_money, resolve_fill_fees};
 use crate::stream::{BrokerExecutionEvent, ExecutionStream, UnmatchedOrderUpdate, UnmatchedReason};
 use crate::tag::DecodedOrderTag;
 use crate::types::{BrokerTrade, OrderSnapshot};
@@ -81,6 +83,7 @@ pub struct ReconcilingStream<S> {
     known: HashMap<String, KnownOrder>,
     pending: VecDeque<SourcedEvent>,
     needs_reconcile: bool,
+    fee_estimator: Option<Arc<dyn FeeSchedulePort>>,
 }
 
 impl<S: ExecutionStream> ReconcilingStream<S> {
@@ -99,7 +102,17 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
             known: HashMap::new(),
             pending: VecDeque::new(),
             needs_reconcile: true,
+            fee_estimator: None,
         }
+    }
+
+    /// Attach an optional statutory [`FeeSchedulePort`] used to populate
+    /// reconciled fill fees when the broker trade book omits them or when
+    /// fills are derived from order-book snapshots.
+    #[must_use]
+    pub fn with_fee_estimator(mut self, estimator: Arc<dyn FeeSchedulePort>) -> Self {
+        self.fee_estimator = Some(estimator);
+        self
     }
 
     /// Seed the consumer's persisted view of an order after a restart.
@@ -273,26 +286,45 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
                 }
                 Some(client_order_id) => {
                     let algo_id = state.algo_id.clone().unwrap_or_else(|| AlgoId::new(""));
+                    // The broker order record's product; Delivery when it
+                    // reports none (core plan 0009).
+                    let product = snap.product.unwrap_or(tantra_core::Product::Delivery);
+                    let estimator = self.fee_estimator.as_deref();
                     let make =
-                        |price: Price, quantity: Quantity, cumulative: Decimal, ts| FillReport {
-                            fill_id: format!("{}:{}", snap.order_id, cumulative.normalize()),
-                            order_id: snap.order_id.clone(),
-                            client_order_id: client_order_id.into(),
-                            instrument: snap.instrument.clone(),
-                            side: snap.side,
-                            price,
-                            quantity,
-                            algo_id: algo_id.clone(),
-                            timestamp: ts,
-                            correlation_id: None,
-                            client_id: None,
-                            account_id: None,
-                            fee: Money::zero_inr(),
-                            fee_breakdown: None,
-                            trace_context: None,
-                            // The broker order record's product; Delivery when it
-                            // reports none (core plan 0009).
-                            product: snap.product.unwrap_or(tantra_core::Product::Delivery),
+                        |price: Price,
+                         quantity: Quantity,
+                         cumulative: Decimal,
+                         ts,
+                         broker_fee: Option<Money>,
+                         broker_breakdown: Option<FeeBreakdown>| {
+                            let (fee, fee_breakdown) = resolve_fill_fees(FillFeeInput {
+                                broker_fee,
+                                broker_breakdown,
+                                estimator,
+                                instrument: &snap.instrument,
+                                side: snap.side,
+                                price,
+                                quantity,
+                                product,
+                            });
+                            FillReport {
+                                fill_id: format!("{}:{}", snap.order_id, cumulative.normalize()),
+                                order_id: snap.order_id.clone(),
+                                client_order_id: client_order_id.into(),
+                                instrument: snap.instrument.clone(),
+                                side: snap.side,
+                                price,
+                                quantity,
+                                algo_id: algo_id.clone(),
+                                timestamp: ts,
+                                correlation_id: None,
+                                client_id: None,
+                                account_id: None,
+                                fee,
+                                fee_breakdown,
+                                trace_context: None,
+                                product,
+                            }
                         };
                     // Exact path: one fill per trade beyond the known quantity.
                     let mut exact: Vec<FillReport> = Vec::new();
@@ -308,8 +340,26 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
                                 continue;
                             }
                             let take = cum - before.max(state.filled);
+                            let (trade_fee, trade_bd) = if take == t.quantity.value() {
+                                (t.fee, t.fee_breakdown)
+                            } else {
+                                (
+                                    t.fee
+                                        .and_then(|f| prorate_money(f, take, t.quantity.value())),
+                                    t.fee_breakdown.and_then(|bd| {
+                                        prorate_breakdown(bd, take, t.quantity.value())
+                                    }),
+                                )
+                            };
                             match Quantity::try_new(take) {
-                                Ok(q) => exact.push(make(t.price, q, cum, t.timestamp)),
+                                Ok(q) => exact.push(make(
+                                    t.price,
+                                    q,
+                                    cum,
+                                    t.timestamp,
+                                    trade_fee,
+                                    trade_bd,
+                                )),
                                 Err(_) => {
                                     exact_ok = false;
                                     break;
@@ -341,7 +391,8 @@ impl<S: ExecutionStream> ReconcilingStream<S> {
                                 self.push(unmatched(UnmatchedReason::MissingFillPrice));
                             }
                             Some((price, quantity)) => {
-                                let fill = make(price, quantity, new_filled, snap.timestamp);
+                                let fill =
+                                    make(price, quantity, new_filled, snap.timestamp, None, None);
                                 self.push_as(
                                     BrokerExecutionEvent::Fill(fill),
                                     EventSource::ReconciledEstimate,

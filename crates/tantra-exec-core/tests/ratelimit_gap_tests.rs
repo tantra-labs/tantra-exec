@@ -287,6 +287,8 @@ impl BrokerExecutor for TradeBroker {
             price: Price::from_rupees("101.25").unwrap(),
             quantity: Quantity::from_u64(3),
             timestamp: chrono::Utc::now(),
+            fee: None,
+            fee_breakdown: None,
         }])
     }
 }

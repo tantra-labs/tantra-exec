@@ -567,6 +567,8 @@ fn trade(id: &str, order_id: &str, qty: u64, price: &str, secs: i64) -> BrokerTr
         price: Price::from_rupees(price).unwrap(),
         quantity: Quantity::from_u64(qty),
         timestamp: chrono::DateTime::from_timestamp(1_700_000_000 + secs, 0).unwrap(),
+        fee: None,
+        fee_breakdown: None,
     }
 }
 

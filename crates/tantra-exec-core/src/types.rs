@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use tantra_core::{
-    InstrumentId, Money, OrderSide, OrderStatus, OrderType, Price, Product, Quantity,
+    FeeBreakdown, InstrumentId, Money, OrderSide, OrderStatus, OrderType, Price, Product, Quantity,
 };
 
 use crate::tag::DecodedOrderTag;
@@ -173,6 +173,12 @@ pub struct BrokerTrade {
     pub quantity: Quantity,
     /// Execution time
     pub timestamp: DateTime<Utc>,
+    /// Total fee reported by the broker for this trade, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee: Option<Money>,
+    /// Itemized fee breakdown reported by the broker for this trade, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_breakdown: Option<FeeBreakdown>,
 }
 
 /// Point-in-time snapshot of a single order resting at the broker

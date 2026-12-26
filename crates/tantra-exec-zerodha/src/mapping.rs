@@ -11,7 +11,7 @@
 //! `complete` in the wild.
 
 use serde_json::Value;
-use tantra_core::{Exchange, OrderSide, OrderStatus, OrderType, Price};
+use tantra_core::{Exchange, OrderSide, OrderStatus, OrderType, Price, Product, TimeInForce};
 use tantra_exec_core::wiring::{BrokerEnumMap, OrderTypeKind};
 use tantra_exec_core::{BrokerError, wire};
 
@@ -34,6 +34,16 @@ pub fn order_status(status: &str) -> OrderStatus {
         .unwrap_or(OrderStatus::PendingNew)
 }
 
+/// Strict inbound order-status translation (rejects unknown tokens).
+pub fn try_order_status(status: &str) -> Result<OrderStatus, BrokerError> {
+    KITE_ORDER_STATUS
+        .get(status)
+        .or_else(|| KITE_TICKER_STATUS.get(status))
+        .ok_or_else(|| {
+            BrokerError::InvalidRequest(format!("unsupported zerodha order status: {status}"))
+        })
+}
+
 /// Kite Connect order-side (`transaction_type`) tokens → canonical [`OrderSide`].
 pub const KITE_ORDER_SIDE: BrokerEnumMap<OrderSide> =
     BrokerEnumMap::new(&[("BUY", OrderSide::Buy), ("SELL", OrderSide::Sell)]);
@@ -48,6 +58,20 @@ pub fn order_side(transaction_type: &str) -> OrderSide {
         .unwrap_or(OrderSide::Buy)
 }
 
+/// Strict inbound order-side translation (rejects unknown tokens).
+pub fn try_order_side(transaction_type: &str) -> Result<OrderSide, BrokerError> {
+    KITE_ORDER_SIDE.get(transaction_type).ok_or_else(|| {
+        BrokerError::InvalidRequest(format!(
+            "unsupported zerodha transaction_type: {transaction_type}"
+        ))
+    })
+}
+
+/// Outbound canonical [`OrderSide`] → Kite `transaction_type` wire token.
+pub fn outbound_side(side: OrderSide) -> &'static str {
+    KITE_ORDER_SIDE.wire_for(side).unwrap_or("BUY")
+}
+
 /// Kite Connect exchange tokens → canonical [`Exchange`].
 ///
 /// Only the equities segments Kite serves (`NSE`/`BSE`) and MCX futures are
@@ -59,9 +83,32 @@ pub const KITE_EXCHANGE: BrokerEnumMap<Exchange> = BrokerEnumMap::new(&[
     ("MCX", Exchange::Mcx),
 ]);
 
+/// Outbound Kite Connect exchange tokens (includes `NFO` and `CDS` for margin/basket APIs).
+pub const KITE_OUTBOUND_EXCHANGE: BrokerEnumMap<Exchange> = BrokerEnumMap::new(&[
+    ("NSE", Exchange::Nse),
+    ("BSE", Exchange::Bse),
+    ("NFO", Exchange::Nfo),
+    ("MCX", Exchange::Mcx),
+    ("CDS", Exchange::Cds),
+]);
+
 /// Translate a Kite exchange token into the canonical exchange (default NSE).
 pub fn exchange(exchange: &str) -> Exchange {
     KITE_EXCHANGE.get(exchange).unwrap_or(Exchange::Nse)
+}
+
+/// Strict inbound exchange translation (rejects unsupported tokens such as `BFO`).
+pub fn try_exchange(exchange: &str) -> Result<Exchange, BrokerError> {
+    KITE_EXCHANGE.get(exchange).ok_or_else(|| {
+        BrokerError::InvalidRequest(format!("unsupported zerodha exchange: {exchange}"))
+    })
+}
+
+/// Outbound canonical [`Exchange`] → Kite wire token.
+pub fn outbound_exchange(exchange: Exchange) -> Result<&'static str, BrokerError> {
+    KITE_OUTBOUND_EXCHANGE.wire_for(exchange).ok_or_else(|| {
+        BrokerError::InvalidRequest(format!("unsupported zerodha exchange: {exchange:?}"))
+    })
 }
 
 /// Kite Connect order-type tokens → order-type *shape*.
@@ -89,11 +136,32 @@ pub fn order_type(
     price: Option<Value>,
     trigger: Option<Value>,
 ) -> Result<OrderType, BrokerError> {
-    let price = price.and_then(|v| wire::price_from_json(&v));
-    let trigger = trigger.and_then(|v| wire::price_from_json(&v));
     let kind = KITE_ORDER_TYPE
         .get(order_type)
         .unwrap_or(OrderTypeKind::Market);
+    decode_order_type_with_kind(order_type, kind, price, trigger)
+}
+
+/// Strict inbound order-type translation (rejects unsupported tokens).
+pub fn try_order_type(
+    order_type: &str,
+    price: Option<Value>,
+    trigger: Option<Value>,
+) -> Result<OrderType, BrokerError> {
+    let kind = KITE_ORDER_TYPE.get(order_type).ok_or_else(|| {
+        BrokerError::InvalidRequest(format!("unsupported zerodha order_type: {order_type}"))
+    })?;
+    decode_order_type_with_kind(order_type, kind, price, trigger)
+}
+
+fn decode_order_type_with_kind(
+    order_type: &str,
+    kind: OrderTypeKind,
+    price: Option<Value>,
+    trigger: Option<Value>,
+) -> Result<OrderType, BrokerError> {
+    let price = price.and_then(|v| wire::price_from_json(&v));
+    let trigger = trigger.and_then(|v| wire::price_from_json(&v));
     let missing = |field: &str| {
         BrokerError::Transport(format!(
             "zerodha order payload missing {field} for {order_type}"
@@ -113,6 +181,60 @@ pub fn order_type(
         ),
     };
     Ok(kind.into_order_type(price, trigger))
+}
+
+/// Outbound [`OrderTypeKind`] → Kite `order_type` wire token.
+pub fn outbound_order_type(kind: OrderTypeKind) -> &'static str {
+    KITE_ORDER_TYPE.wire_for(kind).unwrap_or("MARKET")
+}
+
+/// Kite Connect product tokens → canonical [`Product`].
+///
+/// Cover (`CO`) and bracket (`BO`) are order varieties, not plain product codes,
+/// and are intentionally excluded so unsupported combinations fail closed.
+pub const KITE_PRODUCT: BrokerEnumMap<Product> = BrokerEnumMap::new(&[
+    ("CNC", Product::Delivery),
+    ("MIS", Product::Intraday),
+    ("NRML", Product::Normal),
+    ("MTF", Product::Mtf),
+]);
+
+/// Strict inbound product translation (rejects unknown/variety tokens such as `CO`/`BO`).
+pub fn try_product(product: &str) -> Result<Product, BrokerError> {
+    KITE_PRODUCT
+        .get(product)
+        .ok_or_else(|| BrokerError::Rejected(format!("unsupported zerodha product: {product}")))
+}
+
+/// Outbound canonical [`Product`] → Kite `product` wire token.
+pub fn outbound_product(product: Product) -> Result<&'static str, BrokerError> {
+    KITE_PRODUCT.wire_for(product).ok_or_else(|| {
+        BrokerError::Rejected(format!("product {product:?} has no zerodha product code"))
+    })
+}
+
+/// Kite Connect validity (time-in-force) tokens → canonical [`TimeInForce`].
+pub const KITE_TIF: BrokerEnumMap<TimeInForce> =
+    BrokerEnumMap::new(&[("DAY", TimeInForce::Day), ("IOC", TimeInForce::Ioc)]);
+
+/// Strict inbound validity translation (rejects unsupported tokens such as `GTD`).
+pub fn try_tif(validity: &str) -> Result<TimeInForce, BrokerError> {
+    KITE_TIF.get(validity).ok_or_else(|| {
+        BrokerError::InvalidRequest(format!("unsupported zerodha validity: {validity}"))
+    })
+}
+
+/// Outbound canonical [`TimeInForce`] → Kite `validity` wire token.
+///
+/// `TimeInForce::Gtc` requires an explicit `validity_ttl_minutes > 0` (mapped
+/// to `TTL`), so calling `outbound_tif(TimeInForce::Gtc)` without a TTL fails
+/// closed with [`BrokerError::InvalidRequest`].
+pub fn outbound_tif(tif: TimeInForce) -> Result<&'static str, BrokerError> {
+    KITE_TIF.wire_for(tif).ok_or_else(|| {
+        BrokerError::InvalidRequest(
+            "TimeInForce::Gtc on Zerodha requires explicit validity_ttl_minutes > 0".into(),
+        )
+    })
 }
 
 /// Kite Ticker order-update statuses that translate to a canonical status.

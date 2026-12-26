@@ -26,14 +26,14 @@ use rust_decimal::prelude::ToPrimitive;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use tantra_core::{
-    FillReport, InstrumentId, Money, OrderAck, OrderSide, OrderStatus, Price, Quantity,
-};
+use tantra_core::ports::FeeSchedulePort;
+use tantra_core::{FillReport, InstrumentId, OrderAck, OrderSide, OrderStatus, Price, Quantity};
 use tantra_exec_auth::{StaticTokenProvider, TokenProvider};
 use tantra_exec_core::wire;
 use tantra_exec_core::{
     BrokerError, BrokerExecutionEvent, CorrelationKey, DecodedOrderTag, ExecutionStream,
-    OrderCorrelationStore, UnmatchedOrderUpdate, UnmatchedReason,
+    FillFeeInput, OrderCorrelationStore, UnmatchedOrderUpdate, UnmatchedReason, WireFeeFields,
+    resolve_fill_fees,
 };
 
 /// Default Kite Ticker endpoint.
@@ -109,6 +109,9 @@ pub struct KiteTickerOrderUpdate {
     /// Legacy timestamp field (IST naive)
     #[serde(default)]
     pub timestamp: Option<String>,
+    /// Optional fee / brokerage / breakdown fields when present in the payload.
+    #[serde(flatten)]
+    pub fees: WireFeeFields,
 }
 
 /// Parse a Kite Ticker text frame into order updates.
@@ -208,6 +211,7 @@ pub struct KiteTickerOrderStream {
     pending: VecDeque<BrokerExecutionEvent>,
     fills: HashMap<String, u64>,
     correlation: Option<(Arc<dyn OrderCorrelationStore>, String)>,
+    fee_estimator: Option<Arc<dyn FeeSchedulePort>>,
     reconnected: Arc<AtomicBool>,
 }
 
@@ -219,6 +223,7 @@ impl KiteTickerOrderStream {
             pending: VecDeque::new(),
             fills: HashMap::new(),
             correlation: None,
+            fee_estimator: None,
             reconnected: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -233,6 +238,14 @@ impl KiteTickerOrderStream {
         account: impl Into<String>,
     ) -> Self {
         self.correlation = Some((store, account.into()));
+        self
+    }
+
+    /// Attach an optional statutory [`FeeSchedulePort`] used when ticker
+    /// frames omit itemized or total fees.
+    #[must_use]
+    pub fn with_fee_estimator(mut self, estimator: Arc<dyn FeeSchedulePort>) -> Self {
+        self.fee_estimator = Some(estimator);
         self
     }
 
@@ -347,30 +360,45 @@ impl KiteTickerOrderStream {
                     tracing::warn!(order_id = %update.order_id, "ticker fill has no average or limit price; dropping malformed update");
                     return None;
                 };
+                let instrument = ticker_instrument(&update)?;
+                let side = ticker_side(&update);
+                let quantity = Quantity::from_u64(filled - prev);
+                // Product from the broker update; Delivery when absent (core plan 0009).
+                let product = update
+                    .product
+                    .as_deref()
+                    .and_then(
+                        <tantra_core::Product as tantra_exec_core::ProductCodes>::from_zerodha,
+                    )
+                    .unwrap_or(tantra_core::Product::Delivery);
+                let (broker_fee, broker_breakdown) = update.fees.resolve();
+                let (fee, fee_breakdown) = resolve_fill_fees(FillFeeInput {
+                    broker_fee,
+                    broker_breakdown,
+                    estimator: self.fee_estimator.as_deref(),
+                    instrument: &instrument,
+                    side,
+                    price,
+                    quantity,
+                    product,
+                });
                 Some(BrokerExecutionEvent::Fill(FillReport {
                     fill_id: format!("{}:{filled}", update.order_id),
                     order_id: update.order_id.clone(),
                     client_order_id: client_order_id.into(),
-                    instrument: ticker_instrument(&update)?,
-                    side: ticker_side(&update),
+                    instrument,
+                    side,
                     price,
-                    quantity: Quantity::from_u64(filled - prev),
+                    quantity,
                     algo_id: update.tag.clone().unwrap_or_default().into(),
                     timestamp: ticker_timestamp(&update),
                     correlation_id: None,
                     client_id: None,
                     account_id: None,
-                    fee: Money::zero_inr(),
-                    fee_breakdown: None,
+                    fee,
+                    fee_breakdown,
                     trace_context: None,
-                    // Product from the broker update; Delivery when absent (core plan 0009).
-                    product: update
-                        .product
-                        .as_deref()
-                        .and_then(
-                            <tantra_core::Product as tantra_exec_core::ProductCodes>::from_zerodha,
-                        )
-                        .unwrap_or(tantra_core::Product::Delivery),
+                    product,
                 }))
             }
             "REJECTED" => {
@@ -486,154 +514,182 @@ pub async fn spawn_order_updates_with(
 }
 
 /// Connect to Kite Ticker fetching a fresh session token from `token_provider`
-/// on every initial attempt and reconnect epoch, over a bounded frame channel.
+/// on every initial attempt and reconnect epoch, over a bounded frame channel
+/// driven by [`tantra_market_core::WsClient`].
 pub async fn spawn_order_updates_with_provider(
     api_key: &str,
     token_provider: Arc<dyn TokenProvider>,
     config: TickerConnectConfig,
 ) -> Result<KiteTickerOrderStream, BrokerError> {
-    use futures::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::Message;
+    use tantra_market_core::{
+        WsClient, WsConfig, WsConnectTarget, WsConnectionState, WsError, WsHandshake, WsMessage,
+        WsResult,
+    };
 
-    let (tx, rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
-    let reconnected = Arc::new(AtomicBool::new(false));
-    let reconnected_task = Arc::clone(&reconnected);
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), BrokerError>>();
+    #[derive(Clone)]
+    enum KiteConnectFailure {
+        Auth(String),
+        Token(String),
+        Transport(String),
+    }
 
-    let api_key = api_key.to_string();
-    tokio::spawn(async move {
-        let mut delay = config.backoff;
-        let mut ready = Some(ready_tx);
-        let mut last_err: Option<BrokerError> = None;
+    struct KiteOrderHandshake {
+        api_key: String,
+        ws_url: String,
+        token_provider: Arc<dyn TokenProvider>,
+        last_failure: std::sync::Mutex<Option<KiteConnectFailure>>,
+    }
 
-        for attempt in 1..=config.max_attempts {
-            let tokens = match token_provider.current().await {
+    impl KiteOrderHandshake {
+        fn new(api_key: String, ws_url: String, token_provider: Arc<dyn TokenProvider>) -> Self {
+            Self {
+                api_key,
+                ws_url,
+                token_provider,
+                last_failure: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn set_failure(&self, failure: KiteConnectFailure) {
+            if let Ok(mut guard) = self.last_failure.lock() {
+                *guard = Some(failure);
+            }
+        }
+
+        fn to_broker_error(&self) -> BrokerError {
+            match self.last_failure.lock().ok().and_then(|g| g.clone()) {
+                Some(KiteConnectFailure::Auth(msg) | KiteConnectFailure::Token(msg)) => {
+                    BrokerError::Auth(msg)
+                }
+                Some(KiteConnectFailure::Transport(msg)) => BrokerError::Transport(msg),
+                None => BrokerError::Transport("kite ticker connect attempts exhausted".into()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl WsHandshake for KiteOrderHandshake {
+        async fn prepare(&self) -> WsResult<WsConnectTarget> {
+            let tokens = match self.token_provider.current().await {
                 Ok(t) => t,
                 Err(err) => {
                     let msg = format!("kite ticker token fetch failed: {err}");
-                    last_err = Some(BrokerError::Auth(msg.clone()));
-                    if attempt == config.max_attempts
-                        && let Some(ready) = ready.take()
-                    {
-                        let _ = ready.send(Err(BrokerError::Auth(msg)));
-                    }
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(config.max_backoff);
-                    continue;
+                    self.set_failure(KiteConnectFailure::Token(msg.clone()));
+                    return Err(WsError::Connection(msg));
                 }
             };
             // Kite requires a unique connection id; reuse is rejected.
             let uid = uuid::Uuid::new_v4().simple().to_string();
-            let sep = if config.ws_url.contains('?') {
-                '&'
-            } else {
-                '?'
-            };
+            let sep = if self.ws_url.contains('?') { '&' } else { '?' };
             let url = format!(
-                "{}{sep}api_key={api_key}&access_token={}&uid={uid}",
-                config.ws_url,
+                "{}{sep}api_key={}&access_token={}&uid={uid}",
+                self.ws_url,
+                self.api_key,
                 tokens.access_token.expose_secret()
             );
-            let socket = match tokio_tungstenite::connect_async(&url).await {
-                Ok((ws, _)) => ws,
-                Err(err) => {
-                    let is_auth_reject = matches!(
-                        &err,
-                        tokio_tungstenite::tungstenite::Error::Http(resp)
-                            if resp.status().as_u16() == 401 || resp.status().as_u16() == 403
-                    );
-                    if is_auth_reject {
-                        token_provider.invalidate().await;
-                    }
-                    let sanitized = redact_ws_query_secrets(&err.to_string());
-                    let make_err = || {
-                        if is_auth_reject {
-                            BrokerError::Auth(format!("kite ticker auth rejected: {sanitized}"))
-                        } else {
-                            BrokerError::Transport(format!(
-                                "kite ticker connect failed: {sanitized}"
-                            ))
-                        }
-                    };
-                    if (!is_auth_reject || attempt == config.max_attempts)
-                        && let Some(ready) = ready.take()
-                    {
-                        let _ = ready.send(Err(make_err()));
-                    }
-                    last_err = Some(make_err());
-                    tracing::warn!(
-                        attempt,
-                        error = %sanitized,
-                        "kite ticker connect failed; retrying in {:?}",
-                        delay
-                    );
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(config.max_backoff);
-                    continue;
-                }
-            };
-            if let Some(ready) = ready.take() {
-                let _ = ready.send(Ok(()));
-            } else {
-                reconnected_task.store(true, Ordering::Release);
-            }
-            delay = config.backoff;
+            Ok(WsConnectTarget::new(url))
+        }
 
-            let (mut write, mut read) = socket.split();
-            let mut keepalive = tokio::time::interval(config.keepalive);
-            let mut connected = true;
-            while connected {
-                tokio::select! {
-                    _ = keepalive.tick() => {
-                        if write
-                            .send(Message::Ping(b"tantra".as_slice().into()))
-                            .await
-                            .is_err()
-                        {
-                            connected = false;
+        async fn on_http_error(&self, status: u16) {
+            if status == 401 || status == 403 {
+                self.token_provider.invalidate().await;
+                self.set_failure(KiteConnectFailure::Auth(format!(
+                    "kite ticker auth rejected: HTTP {status}"
+                )));
+            } else {
+                self.set_failure(KiteConnectFailure::Transport(format!(
+                    "kite ticker connect failed: HTTP {status}"
+                )));
+            }
+        }
+    }
+
+    if config.max_attempts == 0 {
+        return Err(BrokerError::Transport(
+            "kite ticker connect attempts exhausted".into(),
+        ));
+    }
+
+    let ws_config = WsConfig {
+        initial_reconnect_delay_secs: config.backoff.as_secs().max(1),
+        max_reconnect_delay_secs: config.max_backoff.as_secs().max(1),
+        heartbeat_interval_secs: config.keepalive.as_secs().max(1),
+        dead_connection_timeout_secs: config.keepalive.as_secs().max(1).saturating_mul(6).max(30),
+        max_reconnect_attempts: Some(config.max_attempts.saturating_sub(1)),
+        ..WsConfig::default()
+    };
+
+    let handshake = Arc::new(KiteOrderHandshake::new(
+        api_key.to_string(),
+        config.ws_url,
+        token_provider,
+    ));
+    let client = Arc::new(WsClient::from_handshake(handshake.clone(), ws_config));
+
+    let reconnected = Arc::new(AtomicBool::new(false));
+    let reconnected_hook = Arc::clone(&reconnected);
+    client.set_on_connected(Arc::new(move |is_reconnect| {
+        if is_reconnect {
+            reconnected_hook.store(true, Ordering::Release);
+        }
+        Box::pin(async { Ok(()) })
+    }));
+
+    let (ws_tx, mut ws_rx) = mpsc::channel::<WsMessage>(WS_FRAME_CHANNEL_CAPACITY);
+    let mut state_rx = client.subscribe_state();
+    client
+        .connect_bounded(ws_tx)
+        .await
+        .map_err(|e| BrokerError::Transport(redact_ws_query_secrets(&e.to_string())))?;
+
+    loop {
+        match state_rx.borrow().clone() {
+            WsConnectionState::Connected => break,
+            WsConnectionState::Failed => {
+                client.disconnect().await;
+                return Err(handshake.to_broker_error());
+            }
+            WsConnectionState::Disconnected
+            | WsConnectionState::Connecting
+            | WsConnectionState::Reconnecting { .. } => {}
+        }
+        if state_rx.changed().await.is_err() {
+            client.disconnect().await;
+            return Err(BrokerError::Transport("kite ticker connector died".into()));
+        }
+    }
+
+    let (frame_tx, frame_rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
+    let client_task = Arc::clone(&client);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                msg = ws_rx.recv() => {
+                    match msg {
+                        Some(ws_msg) if !ws_msg.is_binary => {
+                            if let Ok(text) = String::from_utf8(ws_msg.payload)
+                                && frame_tx.send(text).await.is_err()
+                            {
+                                break;
+                            }
                         }
+                        Some(_) => {}
+                        None => break,
                     }
-                    frame = read.next() => {
-                        match frame {
-                            Some(Ok(Message::Text(text))) => {
-                                if tx.send(text.to_string()).await.is_err() {
-                                    // Consumer dropped: stop reading, close socket.
-                                    connected = false;
-                                }
-                            }
-                            Some(Ok(_)) => {
-                                // Binary market-data ticks, Ping/Pong, Close, raw frames — no execution content.
-                            }
-                            Some(Err(err)) => {
-                                let sanitized = redact_ws_query_secrets(&err.to_string());
-                                tracing::warn!(error = %sanitized, "kite ticker read error");
-                                connected = false;
-                            }
-                            None => connected = false,
-                        }
+                }
+                changed = state_rx.changed() => {
+                    match changed {
+                        Ok(()) if matches!(*state_rx.borrow(), WsConnectionState::Failed) => break,
+                        Ok(()) => {}
+                        Err(_) => break,
                     }
                 }
             }
-            if !connected && attempt < config.max_attempts {
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(config.max_backoff);
-            }
         }
-        if let Some(ready) = ready.take() {
-            let _ = ready.send(Err(last_err.unwrap_or_else(|| {
-                BrokerError::Transport("kite ticker connect attempts exhausted".into())
-            })));
-        }
-        drop(tx);
+        client_task.disconnect().await;
     });
 
-    match ready_rx.await {
-        Ok(Ok(())) => {
-            let mut stream = KiteTickerOrderStream::new(rx);
-            stream.reconnected = reconnected;
-            Ok(stream)
-        }
-        Ok(Err(err)) => Err(err),
-        Err(_) => Err(BrokerError::Transport("kite ticker connector died".into())),
-    }
+    let mut stream = KiteTickerOrderStream::new(frame_rx);
+    stream.reconnected = reconnected;
+    Ok(stream)
 }

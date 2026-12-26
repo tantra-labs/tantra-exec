@@ -1,0 +1,85 @@
+{
+  "broker": "zerodha",
+  "side": {
+    "outbound": {
+      "BUY": "BUY",
+      "SELL": "SELL"
+    },
+    "inbound": {
+      "BUY": "BUY",
+      "SELL": "SELL"
+    },
+    "unsupported": ["SHORT", "UNKNOWN"]
+  },
+  "exchange": {
+    "outbound": {
+      "NSE": "NSE",
+      "BSE": "BSE",
+      "NFO": "NFO",
+      "MCX": "MCX",
+      "CDS": "CDS"
+    },
+    "inbound": {
+      "NSE": "NSE",
+      "BSE": "BSE",
+      "MCX": "MCX"
+    },
+    "unsupported": ["BFO", "NSE_INDEX"]
+  },
+  "order_type": {
+    "outbound": {
+      "market": "MARKET",
+      "limit": "LIMIT",
+      "stop_loss": "SL-M",
+      "stop_limit": "SL"
+    },
+    "inbound": {
+      "MARKET": "market",
+      "LIMIT": "limit",
+      "SL-M": "stop_loss",
+      "SL": "stop_limit"
+    },
+    "unsupported": ["COVER", "BRACKET", "CO", "BO"]
+  },
+  "product": {
+    "outbound": {
+      "delivery": "CNC",
+      "intraday": "MIS",
+      "normal": "NRML",
+      "mtf": "MTF"
+    },
+    "inbound": {
+      "CNC": "delivery",
+      "MIS": "intraday",
+      "NRML": "normal",
+      "MTF": "mtf"
+    },
+    "unsupported": ["COVER", "BRACKET", "cover_order", "bracket_order", "CO", "BO"]
+  },
+  "tif": {
+    "outbound": {
+      "DAY": "DAY",
+      "IOC": "IOC"
+    },
+    "inbound": {
+      "DAY": "DAY",
+      "IOC": "IOC"
+    },
+    "unsupported": ["GTC", "GTD"]
+  },
+  "status": {
+    "inbound": {
+      "COMPLETE": "filled",
+      "REJECTED": "rejected",
+      "CANCELLED": "cancelled",
+      "OPEN": "new",
+      "VALIDATION PENDING": "pending_new",
+      "OPEN PENDING": "pending_new",
+      "TRIGGER PENDING": "pending_new",
+      "PUT ORDER REQ RECEIVED": "pending_new",
+      "AMO QUEUE PENDING": "pending_new",
+      "AMO CANCEL PENDING": "pending_new"
+    },
+    "unsupported": ["BOGUS_STATUS"]
+  }
+}

@@ -20,11 +20,12 @@ use std::sync::Arc;
 use chrono::Utc;
 use serde_json::Value;
 
-use tantra_core::{FillReport, InstrumentId, Money, OrderSide, OrderStatus, Price, Quantity};
+use tantra_core::ports::FeeSchedulePort;
+use tantra_core::{FillReport, InstrumentId, OrderSide, OrderStatus, Price, Quantity};
 use tantra_exec_auth::crypto::sha256_hex;
 use tantra_exec_core::{
-    BrokerError, BrokerExecutionEvent, CorrelationKey, DecodedOrderTag, OrderCorrelationStore,
-    UnmatchedOrderUpdate, UnmatchedReason,
+    BrokerError, BrokerExecutionEvent, CorrelationKey, DecodedOrderTag, FillFeeInput,
+    OrderCorrelationStore, UnmatchedOrderUpdate, UnmatchedReason, WireFeeFields, resolve_fill_fees,
 };
 
 /// Correlation lookup handed to the decoder: store plus the account name the
@@ -46,6 +47,8 @@ pub struct PostbackConfig {
     /// Optional `(store, account)` used to resolve a fill's client order id
     /// when the postback tag is not an exact client UUID.
     pub correlation: Option<(Arc<dyn OrderCorrelationStore>, String)>,
+    /// Optional statutory fee estimator used when a postback omits fees.
+    pub fee_estimator: Option<Arc<dyn FeeSchedulePort>>,
 }
 
 impl std::fmt::Debug for PostbackConfig {
@@ -55,6 +58,7 @@ impl std::fmt::Debug for PostbackConfig {
             .field("path", &self.path)
             .field("api_secret", &"[REDACTED]")
             .field("correlation", &self.correlation.is_some())
+            .field("fee_estimator", &self.fee_estimator.is_some())
             .finish()
     }
 }
@@ -67,6 +71,7 @@ impl PostbackConfig {
             path: POSTBACK_DEFAULT_PATH.to_string(),
             api_secret: tantra_core::SecretString::new(api_secret),
             correlation: None,
+            fee_estimator: None,
         }
     }
 
@@ -78,6 +83,14 @@ impl PostbackConfig {
         account: impl Into<String>,
     ) -> Self {
         self.correlation = Some((store, account.into()));
+        self
+    }
+
+    /// Attach an optional statutory [`FeeSchedulePort`] used when postbacks
+    /// omit itemized or total fees.
+    #[must_use]
+    pub fn with_fee_estimator(mut self, estimator: Arc<dyn FeeSchedulePort>) -> Self {
+        self.fee_estimator = Some(estimator);
         self
     }
 }
@@ -170,6 +183,9 @@ pub struct KitePostback {
     /// Raw status message from the OMS
     #[serde(default)]
     pub status_message_raw: Option<String>,
+    /// Optional fee / brokerage / breakdown fields when present in the payload.
+    #[serde(flatten)]
+    pub fees: WireFeeFields,
 }
 
 /// Decode a postback JSON body into canonical events, verifying each
@@ -182,6 +198,18 @@ pub fn decode_postback_payload(
     api_secret: &str,
     fills: &mut HashMap<String, u64>,
     correlation: PostbackCorrelation<'_>,
+) -> Result<Vec<BrokerExecutionEvent>, BrokerError> {
+    decode_postback_payload_with_fees(payload, api_secret, fills, correlation, None)
+}
+
+/// Same as [`decode_postback_payload`], with an optional [`FeeSchedulePort`]
+/// fallback when the postback payload omits fees.
+pub fn decode_postback_payload_with_fees(
+    payload: &Value,
+    api_secret: &str,
+    fills: &mut HashMap<String, u64>,
+    correlation: PostbackCorrelation<'_>,
+    fee_estimator: Option<&dyn FeeSchedulePort>,
 ) -> Result<Vec<BrokerExecutionEvent>, BrokerError> {
     let items: Vec<&Value> = match payload {
         Value::Array(items) => items.iter().collect(),
@@ -197,7 +225,7 @@ pub fn decode_postback_payload(
         let pb: KitePostback = serde_json::from_value(item.clone())
             .map_err(|e| BrokerError::InvalidRequest(format!("malformed postback: {e}")))?;
         verify_postback(&pb, api_secret)?;
-        if let Some(event) = postback_to_event(&pb, fills, correlation) {
+        if let Some(event) = postback_to_event(&pb, fills, correlation, fee_estimator) {
             events.push(event);
         }
     }
@@ -220,6 +248,7 @@ fn postback_to_event(
     pb: &KitePostback,
     fills: &mut HashMap<String, u64>,
     correlation: PostbackCorrelation<'_>,
+    fee_estimator: Option<&dyn FeeSchedulePort>,
 ) -> Option<BrokerExecutionEvent> {
     let status = pb.status.as_deref().unwrap_or_default().to_uppercase();
     let reason = pb
@@ -270,34 +299,47 @@ fn postback_to_event(
                 tracing::warn!(order_id = %pb.order_id, "postback fill has no average or limit price; dropping malformed update");
                 return None;
             };
+            let instrument = InstrumentId::try_new(
+                exchange_of(pb.exchange.as_deref()),
+                pb.tradingsymbol.clone().unwrap_or_default(),
+            )
+            .ok()?;
+            let side = side_of(pb.transaction_type.as_deref());
+            let quantity = Quantity::from_u64(delta);
+            // Product from the broker update; Delivery when absent (core plan 0009).
+            let product = pb
+                .product
+                .as_deref()
+                .and_then(<tantra_core::Product as tantra_exec_core::ProductCodes>::from_zerodha)
+                .unwrap_or(tantra_core::Product::Delivery);
+            let (broker_fee, broker_breakdown) = pb.fees.resolve();
+            let (fee, fee_breakdown) = resolve_fill_fees(FillFeeInput {
+                broker_fee,
+                broker_breakdown,
+                estimator: fee_estimator,
+                instrument: &instrument,
+                side,
+                price,
+                quantity,
+                product,
+            });
             Some(BrokerExecutionEvent::Fill(FillReport {
                 fill_id: format!("{}:{filled}", pb.order_id),
                 order_id: pb.order_id.clone(),
                 client_order_id: client_order_id.into(),
-                instrument: InstrumentId::try_new(
-                    exchange_of(pb.exchange.as_deref()),
-                    pb.tradingsymbol.clone().unwrap_or_default(),
-                )
-                .ok()?,
-                side: side_of(pb.transaction_type.as_deref()),
+                instrument,
+                side,
                 price,
-                quantity: Quantity::from_u64(delta),
+                quantity,
                 algo_id: pb.tag.clone().unwrap_or_default().into(),
                 timestamp,
                 correlation_id: None,
                 client_id: None,
                 account_id: None,
-                fee: Money::zero_inr(),
-                fee_breakdown: None,
+                fee,
+                fee_breakdown,
                 trace_context: None,
-                // Product from the broker update; Delivery when absent (core plan 0009).
-                product: pb
-                    .product
-                    .as_deref()
-                    .and_then(
-                        <tantra_core::Product as tantra_exec_core::ProductCodes>::from_zerodha,
-                    )
-                    .unwrap_or(tantra_core::Product::Delivery),
+                product,
             }))
         }
         "REJECTED" => {

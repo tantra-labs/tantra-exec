@@ -24,6 +24,7 @@ pub mod correlation;
 pub mod decimal;
 pub mod error;
 pub mod executor;
+pub mod fees;
 pub mod margin;
 pub mod order_norm;
 pub mod ratelimit;
@@ -48,6 +49,10 @@ pub use error::BrokerError;
 pub use executor::{
     BrokerExecutor, IcebergOrderExecutor, MockBrokerExecutor, RiskGatedExecutor,
     validate_native_legs,
+};
+pub use fees::{
+    FillFeeInput, WireFeeFields, infer_instrument_kind, map_fee_product, prorate_breakdown,
+    prorate_money, resolve_fill_fees,
 };
 pub use margin::BasketMarginEstimate;
 pub use order_norm::{

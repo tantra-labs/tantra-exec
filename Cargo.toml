@@ -15,7 +15,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-license = "AGPL-3.0"
+license = "AGPL-3.0-or-later"
 repository = "https://github.com/tantra-labs/tantra-exec"
 
 [workspace.dependencies]
@@ -24,6 +24,7 @@ tantra-core = { path = "../tantra-core" }
 tantra-research = { path = "../tantra-core/crates/tantra-research" }
 tantra-risk = { path = "../tantra-risk" }
 tantra-ledger = { path = "../tantra-ledger/crates/tantra-ledger" }
+tantra-market-core = { path = "../tantra-market/crates/tantra-market-core" }
 
 # Internal bounded-context crates (execution gateway).
 tantra-exec-core = { path = "crates/tantra-exec-core" }

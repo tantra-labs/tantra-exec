@@ -20,8 +20,8 @@ mod postback_listener;
 mod ticker;
 
 pub use postback::{
-    KitePostback, PostbackConfig, decode_postback_payload, postback_checksum,
-    verify_postback_checksum,
+    KitePostback, PostbackConfig, decode_postback_payload, decode_postback_payload_with_fees,
+    postback_checksum, verify_postback_checksum,
 };
 #[cfg(feature = "postback-listener")]
 pub use postback_listener::PostbackListener;
@@ -692,12 +692,15 @@ impl BrokerExecutor for ZerodhaExecutor {
                     .or(t.exchange_timestamp.as_deref())
                     .and_then(wire::parse_broker_ist_datetime)
                     .ok_or_else(|| bad("missing or invalid fill time"))?;
+                let (fee, fee_breakdown) = t.fees.resolve();
                 Ok(BrokerTrade {
                     trade_id: t.trade_id.clone(),
                     order_id: t.order_id.clone().unwrap_or_else(|| order_id.to_string()),
                     price,
                     quantity,
                     timestamp,
+                    fee,
+                    fee_breakdown,
                 })
             })
             .collect()
@@ -929,6 +932,8 @@ struct KiteTrade {
     fill_timestamp: Option<String>,
     #[serde(default)]
     exchange_timestamp: Option<String>,
+    #[serde(flatten)]
+    fees: tantra_exec_core::WireFeeFields,
 }
 
 #[derive(Debug, serde::Deserialize)]

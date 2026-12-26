@@ -1,0 +1,88 @@
+{
+  "broker": "angelone",
+  "side": {
+    "outbound": {
+      "BUY": "BUY",
+      "SELL": "SELL"
+    },
+    "inbound": {
+      "BUY": "BUY",
+      "SELL": "SELL"
+    },
+    "unsupported": ["SHORT", "UNKNOWN"]
+  },
+  "exchange": {
+    "outbound": {
+      "NSE": "NSE",
+      "BSE": "BSE",
+      "NFO": "NFO",
+      "MCX": "MCX",
+      "CDS": "CDS"
+    },
+    "inbound": {
+      "NSE": "NSE",
+      "BSE": "BSE",
+      "NFO": "NFO",
+      "MCX": "MCX",
+      "CDS": "CDS"
+    },
+    "unsupported": ["BFO", "NSE_INDEX"]
+  },
+  "order_type": {
+    "outbound": {
+      "market": "MARKET",
+      "limit": "LIMIT",
+      "stop_loss": "STOPLOSS_MARKET",
+      "stop_limit": "STOPLOSS_LIMIT"
+    },
+    "inbound": {
+      "MARKET": "market",
+      "LIMIT": "limit",
+      "STOPLOSS_MARKET": "stop_loss",
+      "STOPLOSS": "stop_loss",
+      "STOPLOSS_LIMIT": "stop_limit"
+    },
+    "unsupported": ["COVER", "BRACKET", "SL-M"]
+  },
+  "product": {
+    "outbound": {
+      "delivery": "DELIVERY",
+      "intraday": "INTRADAY",
+      "normal": "CARRYFORWARD",
+      "mtf": "MTF"
+    },
+    "inbound": {
+      "DELIVERY": "delivery",
+      "INTRADAY": "intraday",
+      "CARRYFORWARD": "normal",
+      "MTF": "mtf"
+    },
+    "unsupported": ["COVER", "BRACKET", "cover_order", "bracket_order", "CNC", "MIS"]
+  },
+  "tif": {
+    "outbound": {
+      "DAY": "DAY",
+      "IOC": "IOC"
+    },
+    "inbound": {
+      "DAY": "DAY",
+      "IOC": "IOC"
+    },
+    "unsupported": ["GTC", "GTD"]
+  },
+  "status": {
+    "inbound": {
+      "COMPLETE": "filled",
+      "FILLED": "filled",
+      "OPEN": "new",
+      "NEW": "new",
+      "PENDING": "pending_new",
+      "TRIGGER PENDING": "pending_new",
+      "PUT ORDER REQ RECEIVED": "pending_new",
+      "CANCELLED": "cancelled",
+      "CANCELED": "cancelled",
+      "REJECTED": "rejected"
+    },
+    "unsupported": ["BOGUS_STATUS"]
+  }
+}

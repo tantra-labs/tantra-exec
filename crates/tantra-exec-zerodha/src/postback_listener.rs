@@ -13,11 +13,12 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore};
 
+use tantra_core::ports::FeeSchedulePort;
 use tantra_exec_core::{
     BrokerError, ChannelExecutionStream, ExecutionEventSink, OrderCorrelationStore,
 };
 
-use crate::postback::{PostbackConfig, decode_postback_payload};
+use crate::postback::{PostbackConfig, decode_postback_payload_with_fees};
 
 const MAX_HEADER_LINES: usize = 64;
 const MAX_LINE_BYTES: usize = 8 * 1024;
@@ -29,6 +30,7 @@ struct PostbackState {
     route_path: String,
     api_secret: tantra_core::SecretString,
     correlation: Option<(Arc<dyn OrderCorrelationStore>, String)>,
+    fee_estimator: Option<Arc<dyn FeeSchedulePort>>,
     events: ExecutionEventSink,
     /// cumulative filled quantity per broker order id (for UPDATE deltas)
     fills: Mutex<HashMap<String, u64>>,
@@ -51,6 +53,7 @@ impl PostbackListener {
             path,
             api_secret,
             correlation,
+            fee_estimator,
         } = config;
         let listener = TcpListener::bind(addr)
             .await
@@ -68,6 +71,7 @@ impl PostbackListener {
             route_path,
             api_secret,
             correlation,
+            fee_estimator,
             events: sink,
             fills: Mutex::new(HashMap::new()),
         });
@@ -336,11 +340,12 @@ async fn handle_conn(socket: TcpStream, state: Arc<PostbackState>) {
         .correlation
         .as_ref()
         .map(|(store, account)| (store.as_ref(), account.as_str()));
-    let mutations = decode_postback_payload(
+    let mutations = decode_postback_payload_with_fees(
         &payload,
         state.api_secret.expose_secret(),
         &mut fills,
         correlation,
+        state.fee_estimator.as_deref(),
     );
     let events = match mutations {
         Ok(events) => events,

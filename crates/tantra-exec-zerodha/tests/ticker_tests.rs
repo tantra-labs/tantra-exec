@@ -177,11 +177,11 @@ async fn ticker_connector_resolves_into_stream_stream_type() {
     // must surface a Transport error synchronously rather than hang.
     // (No network use beyond loopback failure.)
     let cfg = tantra_exec_zerodha::TickerConnectConfig {
+        ws_url: "ws://127.0.0.1:1".into(),
         max_attempts: 1,
         backoff: Duration::from_millis(1),
         max_backoff: Duration::from_millis(2),
         keepalive: Duration::from_secs(1),
-        ..Default::default()
     };
     let result = tokio::time::timeout(
         Duration::from_secs(10),

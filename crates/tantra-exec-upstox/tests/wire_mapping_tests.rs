@@ -93,3 +93,109 @@ fn order_type_never_fabricates_missing_prices() {
         OrderType::Market
     );
 }
+
+#[test]
+fn golden_order_mapping_fixture_matches_rust_tables() {
+    use tantra_core::{Product, TimeInForce};
+    use tantra_exec_core::wiring::OrderTypeKind;
+
+    let raw = include_str!("fixtures/order_mapping.json");
+    let doc: serde_json::Value = serde_json::from_str(raw).expect("valid order_mapping.json");
+    assert_eq!(doc["broker"], "upstox");
+
+    for (canon, wire) in doc["side"]["outbound"].as_object().unwrap() {
+        let side: OrderSide = serde_json::from_value(json!(canon)).unwrap();
+        assert_eq!(mapping::outbound_side(side), wire.as_str().unwrap());
+    }
+    for (wire, canon) in doc["side"]["inbound"].as_object().unwrap() {
+        let expected: OrderSide = serde_json::from_value(canon.clone()).unwrap();
+        assert_eq!(mapping::try_order_side(wire).unwrap(), expected);
+    }
+    for bad in doc["side"]["unsupported"].as_array().unwrap() {
+        assert!(mapping::try_order_side(bad.as_str().unwrap()).is_err());
+    }
+
+    for (canon, wire) in doc["exchange"]["outbound"].as_object().unwrap() {
+        let ex: Exchange = serde_json::from_value(json!(canon)).unwrap();
+        assert_eq!(
+            mapping::outbound_exchange(ex).unwrap(),
+            wire.as_str().unwrap()
+        );
+    }
+    for (wire, canon) in doc["exchange"]["inbound"].as_object().unwrap() {
+        let expected: Exchange = serde_json::from_value(canon.clone()).unwrap();
+        assert_eq!(mapping::try_exchange(wire).unwrap(), expected);
+    }
+    for bad in doc["exchange"]["unsupported"].as_array().unwrap() {
+        assert!(mapping::try_exchange(bad.as_str().unwrap()).is_err());
+    }
+
+    let kind_from_str = |s: &str| match s {
+        "market" => OrderTypeKind::Market,
+        "limit" => OrderTypeKind::Limit,
+        "stop_loss" => OrderTypeKind::StopLoss,
+        "stop_limit" => OrderTypeKind::StopLimit,
+        other => panic!("unknown order_type kind {other}"),
+    };
+    for (canon, wire) in doc["order_type"]["outbound"].as_object().unwrap() {
+        assert_eq!(
+            mapping::outbound_order_type(kind_from_str(canon)),
+            wire.as_str().unwrap()
+        );
+    }
+    for (wire, canon) in doc["order_type"]["inbound"].as_object().unwrap() {
+        let got =
+            mapping::try_order_type(wire, Some(json!("100.00")), Some(json!("95.00"))).unwrap();
+        let expected = kind_from_str(canon.as_str().unwrap()).into_order_type(
+            Price::from_rupees("100.00").unwrap(),
+            Price::from_rupees("95.00").unwrap(),
+        );
+        assert_eq!(got, expected);
+    }
+    for bad in doc["order_type"]["unsupported"].as_array().unwrap() {
+        assert!(mapping::try_order_type(bad.as_str().unwrap(), None, None).is_err());
+    }
+
+    for (canon, wire) in doc["product"]["outbound"].as_object().unwrap() {
+        let prod: Product = serde_json::from_value(json!(canon)).unwrap();
+        assert_eq!(
+            mapping::outbound_product(prod).unwrap(),
+            wire.as_str().unwrap()
+        );
+    }
+    for (wire, canon) in doc["product"]["inbound"].as_object().unwrap() {
+        let expected: Product = serde_json::from_value(canon.clone()).unwrap();
+        assert_eq!(mapping::try_product(wire).unwrap(), expected);
+    }
+    for bad in doc["product"]["unsupported"].as_array().unwrap() {
+        let s = bad.as_str().unwrap();
+        assert!(mapping::try_product(s).is_err());
+        if let Ok(prod) = serde_json::from_value::<Product>(json!(s)) {
+            assert!(mapping::outbound_product(prod).is_err());
+        }
+    }
+
+    for (canon, wire) in doc["tif"]["outbound"].as_object().unwrap() {
+        let tif: TimeInForce = serde_json::from_value(json!(canon)).unwrap();
+        assert_eq!(mapping::outbound_tif(tif).unwrap(), wire.as_str().unwrap());
+    }
+    for (wire, canon) in doc["tif"]["inbound"].as_object().unwrap() {
+        let expected: TimeInForce = serde_json::from_value(canon.clone()).unwrap();
+        assert_eq!(mapping::try_tif(wire).unwrap(), expected);
+    }
+    for bad in doc["tif"]["unsupported"].as_array().unwrap() {
+        let s = bad.as_str().unwrap();
+        assert!(mapping::try_tif(s).is_err());
+        if let Ok(tif) = serde_json::from_value::<TimeInForce>(json!(s)) {
+            assert!(mapping::outbound_tif(tif).is_err());
+        }
+    }
+
+    for (wire, canon) in doc["status"]["inbound"].as_object().unwrap() {
+        let expected: OrderStatus = serde_json::from_value(canon.clone()).unwrap();
+        assert_eq!(mapping::try_order_status(wire).unwrap(), expected);
+    }
+    for bad in doc["status"]["unsupported"].as_array().unwrap() {
+        assert!(mapping::try_order_status(bad.as_str().unwrap()).is_err());
+    }
+}

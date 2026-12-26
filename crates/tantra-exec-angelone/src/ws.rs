@@ -23,14 +23,14 @@ use rust_decimal::prelude::ToPrimitive;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use tantra_core::{
-    FillReport, InstrumentId, Money, OrderAck, OrderSide, OrderStatus, Price, Quantity,
-};
+use tantra_core::ports::FeeSchedulePort;
+use tantra_core::{FillReport, InstrumentId, OrderAck, OrderSide, OrderStatus, Price, Quantity};
 use tantra_exec_auth::{StaticTokenProvider, TokenProvider};
 use tantra_exec_core::wire;
 use tantra_exec_core::{
     BrokerError, BrokerExecutionEvent, CorrelationKey, DecodedOrderTag, ExecutionStream,
-    OrderCorrelationStore, UnmatchedOrderUpdate, UnmatchedReason,
+    FillFeeInput, OrderCorrelationStore, UnmatchedOrderUpdate, UnmatchedReason, WireFeeFields,
+    resolve_fill_fees,
 };
 
 /// Default SmartStream order-update feed endpoint.
@@ -86,6 +86,9 @@ pub struct AngelOneFeedUpdate {
     /// SEBI algo id carried by the order.
     #[serde(default, rename = "ordertag", alias = "tag")]
     pub order_tag: Option<String>,
+    /// Optional fee / brokerage / breakdown fields when present in the payload.
+    #[serde(flatten)]
+    pub fees: WireFeeFields,
 }
 
 /// Parse a SmartStream text frame into order updates.
@@ -178,6 +181,7 @@ pub struct AngelOneOrderStream {
     pending: VecDeque<BrokerExecutionEvent>,
     fills: HashMap<String, u64>,
     correlation: Option<(Arc<dyn OrderCorrelationStore>, String)>,
+    fee_estimator: Option<Arc<dyn FeeSchedulePort>>,
     reconnected: Arc<AtomicBool>,
 }
 
@@ -189,6 +193,7 @@ impl AngelOneOrderStream {
             pending: VecDeque::new(),
             fills: HashMap::new(),
             correlation: None,
+            fee_estimator: None,
             reconnected: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -203,6 +208,14 @@ impl AngelOneOrderStream {
         account: impl Into<String>,
     ) -> Self {
         self.correlation = Some((store, account.into()));
+        self
+    }
+
+    /// Attach an optional statutory [`FeeSchedulePort`] used when feed updates
+    /// omit itemized or total fees.
+    #[must_use]
+    pub fn with_fee_estimator(mut self, estimator: Arc<dyn FeeSchedulePort>) -> Self {
+        self.fee_estimator = Some(estimator);
         self
     }
 
@@ -316,30 +329,45 @@ impl AngelOneOrderStream {
                     tracing::warn!(order_id = %order_id, "feed fill has no average or limit price; dropping malformed update");
                     return None;
                 };
+                let instrument = feed_instrument(&update)?;
+                let side = feed_side(&update);
+                let quantity = Quantity::from_u64(filled - previous);
+                // Product from the broker update; Delivery when absent (core plan 0009).
+                let product = update
+                    .product_type
+                    .as_deref()
+                    .and_then(
+                        <tantra_core::Product as tantra_exec_core::ProductCodes>::from_angelone,
+                    )
+                    .unwrap_or(tantra_core::Product::Delivery);
+                let (broker_fee, broker_breakdown) = update.fees.resolve();
+                let (fee, fee_breakdown) = resolve_fill_fees(FillFeeInput {
+                    broker_fee,
+                    broker_breakdown,
+                    estimator: self.fee_estimator.as_deref(),
+                    instrument: &instrument,
+                    side,
+                    price,
+                    quantity,
+                    product,
+                });
                 Some(BrokerExecutionEvent::Fill(FillReport {
                     fill_id: format!("{order_id}:{filled}"),
                     order_id,
                     client_order_id: client_order_id.into(),
-                    instrument: feed_instrument(&update)?,
-                    side: feed_side(&update),
+                    instrument,
+                    side,
                     price,
-                    quantity: Quantity::from_u64(filled - previous),
+                    quantity,
                     algo_id: update.order_tag.clone().unwrap_or_default().into(),
                     timestamp: feed_timestamp(&update),
                     correlation_id: None,
                     client_id: None,
                     account_id: None,
-                    fee: Money::zero_inr(),
-                    fee_breakdown: None,
+                    fee,
+                    fee_breakdown,
                     trace_context: None,
-                    // Product from the broker update; Delivery when absent (core plan 0009).
-                    product: update
-                        .product_type
-                        .as_deref()
-                        .and_then(
-                            <tantra_core::Product as tantra_exec_core::ProductCodes>::from_angelone,
-                        )
-                        .unwrap_or(tantra_core::Product::Delivery),
+                    product,
                 }))
             }
             "REJECTED" => {

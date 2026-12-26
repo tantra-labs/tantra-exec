@@ -73,6 +73,17 @@ impl<T: Copy> BrokerEnumMap<T> {
     }
 }
 
+impl<T: Copy + PartialEq> BrokerEnumMap<T> {
+    /// Reverse lookup: return the first declared wire token for a canonical
+    /// enum value, or `None` if unsupported by this broker table.
+    pub fn wire_for(&self, canonical: T) -> Option<&'static str> {
+        self.table
+            .iter()
+            .find(|(_, value)| *value == canonical)
+            .map(|(token, _)| *token)
+    }
+}
+
 /// Discriminant of [`OrderType`] without the price payloads.
 ///
 /// Wire order-type tokens name the *shape* of an order (`LIMIT`, `SL-M`, `SL`,
