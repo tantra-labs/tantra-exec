@@ -338,10 +338,11 @@ impl AngelOneExecutor {
             tokens.access_token.expose_secret(),
         ));
         Self {
-            client: reqwest::Client::builder()
-                .timeout(Self::REQUEST_TIMEOUT)
-                .build()
-                .expect("reqwest client builds without a TLS backend failure"),
+            client: tantra_exec_auth::egress::build_http_client(
+                &tantra_core::EgressConfig::default(),
+                Self::REQUEST_TIMEOUT,
+            )
+            .expect("reqwest client builds without a TLS backend failure"),
             base_url: DEFAULT_BASE_URL.to_string(),
             access_token: tokens.access_token.clone(),
             feed_token: tokens.feed_token.clone(),
@@ -360,10 +361,11 @@ impl AngelOneExecutor {
         token_provider: Arc<dyn TokenProvider>,
     ) -> Self {
         Self {
-            client: reqwest::Client::builder()
-                .timeout(Self::REQUEST_TIMEOUT)
-                .build()
-                .expect("reqwest client builds without a TLS backend failure"),
+            client: tantra_exec_auth::egress::build_http_client(
+                &tantra_core::EgressConfig::default(),
+                Self::REQUEST_TIMEOUT,
+            )
+            .expect("reqwest client builds without a TLS backend failure"),
             base_url: DEFAULT_BASE_URL.to_string(),
             access_token: tantra_core::SecretString::new(""),
             feed_token: None,
@@ -383,11 +385,23 @@ impl AngelOneExecutor {
 
     /// Override the HTTP request timeout applied to REST calls.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.client = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .expect("reqwest client builds without a TLS backend failure");
+        self.client = tantra_exec_auth::egress::build_http_client(
+            &tantra_core::EgressConfig::default(),
+            timeout,
+        )
+        .expect("reqwest client builds without a TLS backend failure");
         self
+    }
+
+    /// Configure outbound egress (`bind_addr`, `proxy_url`, `no_proxy`) for REST calls.
+    pub fn with_egress(
+        mut self,
+        egress: &tantra_core::EgressConfig,
+        timeout: Duration,
+    ) -> Result<Self, BrokerError> {
+        self.client = tantra_exec_auth::egress::build_http_client(egress, timeout)
+            .map_err(|e| BrokerError::InvalidRequest(format!("invalid egress config: {e}")))?;
+        Ok(self)
     }
 
     /// Register an explicit [`InstrumentSpec`] (tick size + lot size) for validation.

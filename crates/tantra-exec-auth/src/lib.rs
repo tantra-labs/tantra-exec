@@ -17,7 +17,9 @@
 pub mod credentials;
 pub mod crypto;
 pub mod edis;
+pub mod egress;
 pub mod error;
+pub mod gateway;
 pub mod login;
 pub mod session_store;
 pub mod tokens;
@@ -33,7 +35,9 @@ pub use edis::{
     CdslGateway, EdisEntry, EdisOutcome, EdisPreAuthorizer, EdisRequest, EdisStatus,
     HttpCdslGateway,
 };
+pub use egress::{HttpEgressCheck, build_http_client, verify_egress_ip, verify_live_egress};
 pub use error::AuthError;
+pub use gateway::{GatewayState, SessionGateway};
 pub use login::{
     AngelOneLoginConfig, AngelOneSmartLogin, AuthHttpClient, AuthHttpRequest, HttpReply, LoginFlow,
     ReqwestAuthHttpClient, UpstoxLoginConfig, UpstoxOauthLogin, ZerodhaHeadlessLogin,

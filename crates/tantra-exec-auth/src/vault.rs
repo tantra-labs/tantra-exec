@@ -166,11 +166,15 @@ struct VaultSecretFields {
 impl VaultCredentialStore {
     /// Construct a [`VaultCredentialStore`] with explicit timeouts and TLS verification.
     pub fn new(cfg: VaultConfig) -> Result<Self, AuthError> {
-        let client = reqwest::Client::builder()
-            .timeout(cfg.timeout)
-            .connect_timeout(cfg.timeout.min(Duration::from_secs(3)))
-            .user_agent("tantra-exec-auth/0.1")
-            .build()
+        Self::with_egress(cfg, &tantra_core::EgressConfig::default())
+    }
+
+    /// Construct a [`VaultCredentialStore`] enforcing the given [`tantra_core::EgressConfig`].
+    pub fn with_egress(
+        cfg: VaultConfig,
+        egress: &tantra_core::EgressConfig,
+    ) -> Result<Self, AuthError> {
+        let client = crate::egress::build_http_client(egress, cfg.timeout)
             .map_err(|e| AuthError::Config(format!("failed to build Vault HTTP client: {e}")))?;
 
         Ok(Self {

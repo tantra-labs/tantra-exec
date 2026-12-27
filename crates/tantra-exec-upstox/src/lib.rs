@@ -93,10 +93,11 @@ impl UpstoxExecutor {
             base_url: base_url.into(),
             token_provider: provider,
             instrument_specs: HashMap::new(),
-            client: reqwest::Client::builder()
-                .timeout(Self::REQUEST_TIMEOUT)
-                .build()
-                .expect("reqwest client builds without a TLS backend failure"),
+            client: tantra_exec_auth::egress::build_http_client(
+                &tantra_core::EgressConfig::default(),
+                Self::REQUEST_TIMEOUT,
+            )
+            .expect("reqwest client builds without a TLS backend failure"),
         }
     }
 
@@ -120,10 +121,11 @@ impl UpstoxExecutor {
             base_url: base_url.into(),
             token_provider,
             instrument_specs: HashMap::new(),
-            client: reqwest::Client::builder()
-                .timeout(Self::REQUEST_TIMEOUT)
-                .build()
-                .expect("reqwest client builds without a TLS backend failure"),
+            client: tantra_exec_auth::egress::build_http_client(
+                &tantra_core::EgressConfig::default(),
+                Self::REQUEST_TIMEOUT,
+            )
+            .expect("reqwest client builds without a TLS backend failure"),
         }
     }
 
@@ -143,11 +145,23 @@ impl UpstoxExecutor {
 
     /// Override the HTTP request timeout applied to REST calls.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.client = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .expect("reqwest client builds without a TLS backend failure");
+        self.client = tantra_exec_auth::egress::build_http_client(
+            &tantra_core::EgressConfig::default(),
+            timeout,
+        )
+        .expect("reqwest client builds without a TLS backend failure");
         self
+    }
+
+    /// Configure outbound egress (`bind_addr`, `proxy_url`, `no_proxy`) for REST calls.
+    pub fn with_egress(
+        mut self,
+        egress: &tantra_core::EgressConfig,
+        timeout: Duration,
+    ) -> Result<Self, BrokerError> {
+        self.client = tantra_exec_auth::egress::build_http_client(egress, timeout)
+            .map_err(|e| BrokerError::InvalidRequest(format!("invalid egress config: {e}")))?;
+        Ok(self)
     }
 
     /// Wrap with the Upstox rate-limit preset.

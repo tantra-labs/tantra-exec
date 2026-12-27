@@ -643,7 +643,8 @@ pub async fn spawn_order_updates_with_provider(
         .map_err(|e| BrokerError::Transport(redact_ws_query_secrets(&e.to_string())))?;
 
     loop {
-        match state_rx.borrow().clone() {
+        let state = state_rx.borrow().clone();
+        match state {
             WsConnectionState::Connected => break,
             WsConnectionState::Failed => {
                 client.disconnect().await;
@@ -692,4 +693,152 @@ pub async fn spawn_order_updates_with_provider(
     let mut stream = KiteTickerOrderStream::new(frame_rx);
     stream.reconnected = reconnected;
     Ok(stream)
+}
+
+/// Lifecycle state of the supervised Kite Ticker connection (Plan 0028 Phase B6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TickerSupervisorState {
+    /// WebSocket is connected and forwarding order updates.
+    Connected,
+    /// Attempting to reconnect with capped exponential backoff + deterministic jitter.
+    Reconnecting {
+        /// 1-based reconnect attempt counter.
+        attempt: u32,
+    },
+    /// Unrecoverable failure.
+    Failed(String),
+    /// Cleanly stopped due to lease loss / shutdown signal or stream drop.
+    Stopped,
+}
+
+fn supervised_backoff_delay(attempt: u32, base: Duration, max: Duration) -> Duration {
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX).max(1);
+    let cap_ms = u64::try_from(max.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(base_ms);
+    let exp_shift = attempt.saturating_sub(1).min(20);
+    let raw_ms = base_ms.saturating_mul(1u64 << exp_shift).min(cap_ms);
+    let hash = u64::from(attempt)
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407)
+        >> 32;
+    let jitter_bound = (raw_ms / 4).saturating_add(1);
+    let jitter_ms = hash % jitter_bound;
+    Duration::from_millis(raw_ms.saturating_add(jitter_ms).min(cap_ms))
+}
+
+/// Spawn a supervised Kite Ticker order-update stream that retries forever with
+/// capped exponential backoff and deterministic jitter until `shutdown_rx`
+/// signals lease loss / shutdown (or the returned stream is dropped).
+pub fn spawn_supervised_order_updates(
+    api_key: impl Into<String>,
+    token_provider: Arc<dyn TokenProvider>,
+    config: TickerConnectConfig,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> (
+    KiteTickerOrderStream,
+    tokio::sync::watch::Receiver<TickerSupervisorState>,
+) {
+    let api_key = api_key.into();
+    let (frame_tx, frame_rx) = mpsc::channel::<String>(WS_FRAME_CHANNEL_CAPACITY);
+    let mut stream = KiteTickerOrderStream::new(frame_rx);
+    let stream_reconnected = Arc::clone(&stream.reconnected);
+    // Keep `stream` mutable only for returning it; reconnected Arc is shared.
+    let _ = &mut stream;
+
+    let (state_tx, state_rx) =
+        tokio::sync::watch::channel(TickerSupervisorState::Reconnecting { attempt: 0 });
+
+    tokio::spawn(async move {
+        let mut attempt: u32 = 0;
+        let mut has_connected_once = false;
+
+        loop {
+            if *shutdown_rx.borrow() {
+                let _ = state_tx.send(TickerSupervisorState::Stopped);
+                break;
+            }
+
+            attempt = attempt.saturating_add(1);
+            let _ = state_tx.send(TickerSupervisorState::Reconnecting { attempt });
+
+            let single_attempt_cfg = TickerConnectConfig {
+                max_attempts: 1,
+                ..config.clone()
+            };
+
+            let connect_res = tokio::select! {
+                res = spawn_order_updates_with_provider(
+                    &api_key,
+                    Arc::clone(&token_provider),
+                    single_attempt_cfg,
+                ) => Some(res),
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        None
+                    } else {
+                        continue;
+                    }
+                }
+            };
+
+            let Some(res) = connect_res else {
+                let _ = state_tx.send(TickerSupervisorState::Stopped);
+                break;
+            };
+
+            match res {
+                Ok(mut inner_stream) => {
+                    attempt = 0;
+                    if has_connected_once {
+                        stream_reconnected.store(true, Ordering::Release);
+                    }
+                    has_connected_once = true;
+                    let _ = state_tx.send(TickerSupervisorState::Connected);
+
+                    loop {
+                        tokio::select! {
+                            frame = inner_stream.frame_rx.recv() => {
+                                match frame {
+                                    Some(text) => {
+                                        if frame_tx.send(text).await.is_err() {
+                                            let _ = state_tx.send(TickerSupervisorState::Stopped);
+                                            return;
+                                        }
+                                    }
+                                    None => break,
+                                }
+                            }
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    let _ = state_tx.send(TickerSupervisorState::Stopped);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        attempt,
+                        error = %err,
+                        "supervised kite ticker connect failed; scheduling retry"
+                    );
+                }
+            }
+
+            let delay = supervised_backoff_delay(attempt, config.backoff, config.max_backoff);
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        let _ = state_tx.send(TickerSupervisorState::Stopped);
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    (stream, state_rx)
 }

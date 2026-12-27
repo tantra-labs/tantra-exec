@@ -30,6 +30,7 @@ pub mod order_norm;
 pub mod ratelimit;
 pub mod reconcile;
 pub mod sequencing;
+pub mod session_lease;
 pub mod sim;
 pub mod stream;
 pub mod tag;
@@ -66,6 +67,7 @@ pub use ratelimit::{
 };
 pub use reconcile::{EventSource, ReconcilingStream, SourcedEvent};
 pub use sequencing::sequence_hedged_spread_legs;
+pub use session_lease::InMemorySessionLease;
 pub use sim::{SimExecutionPort, SimOpenOrder};
 pub use stream::{
     BrokerExecutionEvent, ChannelExecutionStream, ExecutionEventSink, ExecutionStream,

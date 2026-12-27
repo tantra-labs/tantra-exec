@@ -27,8 +27,9 @@ pub use postback::{
 pub use postback_listener::PostbackListener;
 pub use ticker::{
     KiteTickerOrderStream, KiteTickerOrderUpdate, TICKER_WS_URL, TickerConnectConfig,
-    WS_FRAME_CHANNEL_CAPACITY, parse_order_update_frame, redact_ws_query_secrets,
-    spawn_order_updates, spawn_order_updates_with, spawn_order_updates_with_provider,
+    TickerSupervisorState, WS_FRAME_CHANNEL_CAPACITY, parse_order_update_frame,
+    redact_ws_query_secrets, spawn_order_updates, spawn_order_updates_with,
+    spawn_order_updates_with_provider, spawn_supervised_order_updates,
 };
 
 use async_trait::async_trait;
@@ -109,10 +110,11 @@ impl ZerodhaExecutor {
             validity_ttl_minutes: None,
             token_provider: provider,
             instrument_specs: HashMap::new(),
-            client: reqwest::Client::builder()
-                .timeout(Self::REQUEST_TIMEOUT)
-                .build()
-                .expect("reqwest client builds without a TLS backend failure"),
+            client: tantra_exec_auth::egress::build_http_client(
+                &tantra_core::EgressConfig::default(),
+                Self::REQUEST_TIMEOUT,
+            )
+            .expect("reqwest client builds without a TLS backend failure"),
         }
     }
 
@@ -137,10 +139,11 @@ impl ZerodhaExecutor {
             validity_ttl_minutes: None,
             token_provider,
             instrument_specs: HashMap::new(),
-            client: reqwest::Client::builder()
-                .timeout(Self::REQUEST_TIMEOUT)
-                .build()
-                .expect("reqwest client builds without a TLS backend failure"),
+            client: tantra_exec_auth::egress::build_http_client(
+                &tantra_core::EgressConfig::default(),
+                Self::REQUEST_TIMEOUT,
+            )
+            .expect("reqwest client builds without a TLS backend failure"),
         }
     }
 
@@ -172,11 +175,23 @@ impl ZerodhaExecutor {
 
     /// Override the HTTP request timeout applied to REST calls.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.client = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .expect("reqwest client builds without a TLS backend failure");
+        self.client = tantra_exec_auth::egress::build_http_client(
+            &tantra_core::EgressConfig::default(),
+            timeout,
+        )
+        .expect("reqwest client builds without a TLS backend failure");
         self
+    }
+
+    /// Configure outbound egress (`bind_addr`, `proxy_url`, `no_proxy`) for REST calls.
+    pub fn with_egress(
+        mut self,
+        egress: &tantra_core::EgressConfig,
+        timeout: Duration,
+    ) -> Result<Self, BrokerError> {
+        self.client = tantra_exec_auth::egress::build_http_client(egress, timeout)
+            .map_err(|e| BrokerError::InvalidRequest(format!("invalid egress config: {e}")))?;
+        Ok(self)
     }
 
     /// Wrap with the Kite Connect rate-limit preset (order bucket 3/s burst 3,

@@ -84,12 +84,21 @@ pub struct ReqwestAuthHttpClient {
 
 impl ReqwestAuthHttpClient {
     /// Client with sane defaults (no internal redirects for OAuth intercepts).
-    pub fn new() -> reqwest::Result<Self> {
-        Ok(Self {
-            client: reqwest::Client::builder()
-                .user_agent("tantra-exec-auth/0.1")
-                .build()?,
-        })
+    pub fn new() -> Result<Self, AuthError> {
+        Self::with_egress(
+            &tantra_core::EgressConfig::default(),
+            std::time::Duration::from_secs(30),
+        )
+    }
+
+    /// Construct an auth HTTP client enforcing the given [`tantra_core::EgressConfig`].
+    pub fn with_egress(
+        egress: &tantra_core::EgressConfig,
+        timeout: std::time::Duration,
+    ) -> Result<Self, AuthError> {
+        let client = crate::egress::build_http_client(egress, timeout)
+            .map_err(|e| AuthError::Config(format!("failed to build auth HTTP client: {e}")))?;
+        Ok(Self { client })
     }
 }
 
