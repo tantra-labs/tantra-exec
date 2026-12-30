@@ -9,6 +9,7 @@
 2. **Incomplete `BrokerExecutor` Port (`crates/tantra-exec-core/src/executor.rs:73-199`)**:
    - `modify_order(&self, order_id: &str, new_price, new_quantity)` omits `new_trigger_price`, `new_order_type`, `new_tif`, `disclosed_qty`, `variety`, and `leg`; `cancel_order(&self, order_id: &str)` omits `variety` and `leg`.
    - Missing methods for `cancel_all_orders`, `fetch_holdings` (Demat holdings vs intraday `fetch_positions`), `fetch_day_trades` (full day tradebook; per-order `fetch_trades` is also stubbed in AngelOne, Upstox, and Paper), `convert_position`, `estimate_order_margin` (single order + brokerage charges; `estimate_basket_margin` is stubbed in AngelOne and Upstox), `place_gtt`/`modify_gtt`/`cancel_gtt`/`fetch_gtts`, `set_broker_kill_switch`, and 3-state `SessionHealth::{Valid, Expired, Inconclusive}`.
+   - Callers still encode order structure as `Product::CoverOrder`/`BracketOrder`; migrate them to `OrderRequest.variety` (`OrderVariety::Cover`/`SuperBracket`, tantra-core gap 0024 closed `17f4aca`) so core can delete those `Product` variants.
    - `submit_bracket` and `modify_stop` are stubbed across all four existing executor crates (`zerodha`, `angelone`, `upstox`, `paper`).
    - `ResilientRouter` (`crates/tantra-exec-router/src/sor.rs:171`) does not implement `BrokerExecutor` and lacks smart target-position (`place_smart_order`) and BUY-before-SELL basket orchestration.
 
