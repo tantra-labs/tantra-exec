@@ -660,6 +660,9 @@ impl PaperExchange {
                         book.add_order(*last, 1);
                     }
                 }
+                // Session statistics carry no book liquidity; only the last
+                // price (applied below) is used.
+                Tick::Stats { .. } => {}
             }
         }
         if let Some(last) = tick.last_price() {

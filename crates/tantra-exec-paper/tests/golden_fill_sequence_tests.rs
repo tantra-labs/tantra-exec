@@ -76,6 +76,7 @@ fn golden_fill_sequence_net_position_and_cash() {
                 last_price: Some(p),
                 exchange_ts: ts,
                 receive_ts: ts,
+                stats: None,
             });
             let side = match f.side.as_str() {
                 "BUY" => {
