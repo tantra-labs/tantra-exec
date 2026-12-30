@@ -442,6 +442,8 @@ impl TwapPlan {
             client_id: parent.client_id.clone(),
             correlation_id: Some(self.parent_client_order_id),
             trace_context: parent.trace_context,
+            variety: tantra_core::OrderVariety::Regular,
+            disclosed_quantity: None,
         }
     }
 }

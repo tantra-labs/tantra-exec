@@ -150,6 +150,8 @@ pub async fn run_synthetic_iceberg(
             client_id: parent.client_id.clone(),
             correlation_id: Some(parent.client_order_id.as_uuid()),
             trace_context: parent.trace_context,
+            variety: tantra_core::OrderVariety::Regular,
+            disclosed_quantity: None,
         };
         let ack = executor.place_order(child).await?;
         let order_id = ack.order_id.clone();

@@ -76,6 +76,8 @@ fn sample_order_request() -> OrderRequest {
         tif: TimeInForce::Day,
         tag: Some("entry-1".to_owned()),
         trace_context: Default::default(),
+        variety: tantra_core::OrderVariety::Regular,
+        disclosed_quantity: None,
     }
 }
 

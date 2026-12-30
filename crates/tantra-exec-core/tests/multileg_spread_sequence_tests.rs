@@ -22,6 +22,8 @@ fn leg(side: OrderSide, strike: &str) -> OrderRequest {
         correlation_id: None,
         trace_context: None,
         product: tantra_core::Product::Delivery,
+        variety: tantra_core::OrderVariety::Regular,
+        disclosed_quantity: None,
     }
 }
 
