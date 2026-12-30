@@ -204,10 +204,17 @@ pub fn map_fee_product(product: Product, kind: InstrumentKind) -> FeeProduct {
         Product::Delivery | Product::Mtf => FeeProduct::Delivery,
         Product::Intraday | Product::CoverOrder | Product::BracketOrder => FeeProduct::Intraday,
         Product::Normal => match kind {
-            InstrumentKind::Equity => FeeProduct::Delivery,
-            InstrumentKind::Future | InstrumentKind::Option | InstrumentKind::Index => {
-                FeeProduct::Carryforward
-            }
+            InstrumentKind::Equity
+            | InstrumentKind::Etf
+            | InstrumentKind::Bond
+            | InstrumentKind::Ipo
+            | InstrumentKind::MutualFund
+            | InstrumentKind::Other => FeeProduct::Delivery,
+            InstrumentKind::Future
+            | InstrumentKind::Option
+            | InstrumentKind::Index
+            | InstrumentKind::Fx
+            | InstrumentKind::Commodity => FeeProduct::Carryforward,
         },
     }
 }
