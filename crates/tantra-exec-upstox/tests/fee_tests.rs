@@ -36,6 +36,7 @@ fn sample_breakdown() -> FeeBreakdown {
         gst: inr("3.78"),
         stamp_duty: inr("0.30"),
         sebi_charges: inr("0.02"),
+        dp_charges: inr("0"),
     }
 }
 

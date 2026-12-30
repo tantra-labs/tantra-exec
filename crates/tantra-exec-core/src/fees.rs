@@ -92,6 +92,7 @@ impl WireFeeFields {
                 gst: gst.unwrap_or_else(Money::zero_inr),
                 stamp_duty: stamp_duty.unwrap_or_else(Money::zero_inr),
                 sebi_charges: sebi_charges.unwrap_or_else(Money::zero_inr),
+                dp_charges: Money::zero_inr(), // DP charge: modeled by IndiaFeeSchedule (core gap 0023)
             };
             let total = explicit_total.or_else(|| bd.total().ok());
             return (total, Some(bd));
@@ -240,5 +241,6 @@ pub fn prorate_breakdown(bd: FeeBreakdown, part: Decimal, whole: Decimal) -> Opt
         gst: prorate_money(bd.gst, part, whole)?,
         stamp_duty: prorate_money(bd.stamp_duty, part, whole)?,
         sebi_charges: prorate_money(bd.sebi_charges, part, whole)?,
+        dp_charges: prorate_money(bd.dp_charges, part, whole)?,
     })
 }
