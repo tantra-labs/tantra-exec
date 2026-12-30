@@ -11,7 +11,7 @@ Per workspace rule `.agents/rules/gap-tracking.md`:
 
 | # | Title | Target Scope | Status |
 |---|---|---|---|
-| *(none)* | — | — | — |
+| [0006](0006-unified-broker-execution-dhan-zerodha-angelone-and-smart-routing.md) | Unified Broker Execution ACL (`DhanHQ v2`, `Zerodha Kite v3`, `AngelOne SmartAPI v2`) and Smart Routing Pipeline (`C1`, `C4`–`C7`, `C10`) | `tantra-exec-{core,auth,router,dhan,zerodha,angelone,upstox,paper}` | Proposed (2026-12-30; root plan `0037`) |
 
 ## Implemented Plans
 

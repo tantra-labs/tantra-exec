@@ -11,6 +11,8 @@ Per workspace rule `.agents/rules/gap-tracking.md`:
 
 | # | Title | Area |
 |---|---|---|
+| [0021](0021-missing-dhan-executor-and-broker-port-surface-expansion.md) | Missing `tantra-exec-dhan` crate and incomplete `BrokerExecutor` / `ResilientRouter` port surface (plan `0006`, root plan `0037`) | `tantra-exec-{core,auth,router,dhan,zerodha,angelone,upstox,paper}` |
+| [0022](0022-zerodha-nfo-cds-angelone-rms-partial-fill-vwap-and-crypto-bugs.md) | Zerodha `NFO`/`CDS` corruption, AngelOne `getRMS`/`"MARGIN"`/header bugs, Upstox trigger wipe, partial-fill VWAP bug, `FreezeLimitCatalog` `NFO` mismatch, global lock, and hand-rolled crypto (plan `0006`, root plan `0037`) | `tantra-exec-{zerodha,angelone,upstox,router,core,auth}` |
 
 ## Closed Gaps
 
