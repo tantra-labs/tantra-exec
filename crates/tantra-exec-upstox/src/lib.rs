@@ -218,9 +218,9 @@ impl UpstoxExecutor {
         let validity = match req.tif {
             TimeInForce::Day => "DAY",
             TimeInForce::Ioc => "IOC",
-            TimeInForce::Gtc => {
+            TimeInForce::Gtc | TimeInForce::Ttl { .. } => {
                 return Err(BrokerError::InvalidRequest(
-                    "TimeInForce::Gtc is not supported by Upstox v2 regular orders; use Day or Ioc"
+                    "TimeInForce::Gtc/Ttl is not supported by Upstox v2 regular orders; use Day or Ioc"
                         .into(),
                 ));
             }

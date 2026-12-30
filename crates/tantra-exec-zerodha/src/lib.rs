@@ -284,6 +284,10 @@ impl ZerodhaExecutor {
                 form.insert("validity", "TTL".to_string());
                 form.insert("validity_ttl", ttl.to_string());
             }
+            TimeInForce::Ttl { minutes } => {
+                form.insert("validity", "TTL".to_string());
+                form.insert("validity_ttl", minutes.to_string());
+            }
         }
         form.insert("tag", validated.wire_tag_for_broker("zerodha"));
 

@@ -112,9 +112,10 @@ fn build_validated_order_payload(validated: &ValidatedOrder) -> Result<Value, Br
     let duration = match &req.tif {
         TimeInForce::Day => "DAY",
         TimeInForce::Ioc => "IOC",
-        TimeInForce::Gtc => {
+        TimeInForce::Gtc | TimeInForce::Ttl { .. } => {
             return Err(BrokerError::InvalidRequest(
-                "TimeInForce::Gtc is not supported by Angel One SmartAPI; use Day or Ioc".into(),
+                "TimeInForce::Gtc/Ttl is not supported by Angel One SmartAPI; use Day or Ioc"
+                    .into(),
             ));
         }
     };
