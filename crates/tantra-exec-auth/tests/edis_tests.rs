@@ -4,11 +4,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use std::sync::Arc;
-use tantra_exec_auth::edis::{
-    CdslGateway, EdisEntry, EdisPreAuthorizer, EdisRequest, EdisStatus, HttpCdslGateway,
-};
+use tantra_exec_auth::edis::{CdslGateway, EdisEntry, EdisPreAuthorizer, EdisRequest, EdisStatus};
 use tantra_exec_auth::error::AuthError;
-use tantra_exec_auth::login::{AuthHttpClient, AuthHttpRequest, HttpReply};
 use tokio::sync::Mutex;
 
 fn now() -> DateTime<Utc> {
@@ -155,111 +152,4 @@ fn edis_request_draft_has_unique_ids() {
     let r2 = EdisRequest::draft("AB1234", vec![entry("INE", 2)], now());
     assert_ne!(r1.request_id, r2.request_id);
     assert!(matches!(r1.status, EdisStatus::Draft));
-}
-
-// ---------------------------------------------------------------------------
-// HttpCdslGateway over the scripted transport
-// ---------------------------------------------------------------------------
-
-#[async_trait]
-impl AuthHttpClient for ScriptedHttp {
-    async fn execute(&self, req: AuthHttpRequest) -> Result<HttpReply, AuthError> {
-        self.sent.lock().await.push(req);
-        Ok(self.reply.lock().await.clone())
-    }
-}
-
-struct ScriptedHttp {
-    reply: Mutex<HttpReply>,
-    sent: Mutex<Vec<AuthHttpRequest>>,
-}
-
-#[tokio::test]
-async fn http_gateway_maps_wire_status_to_edis_status() {
-    let http = Arc::new(ScriptedHttp {
-        reply: Mutex::new(HttpReply {
-            status: 200,
-            body: r#"{"status":"authorized"}"#.into(),
-        }),
-        sent: Mutex::new(Vec::new()),
-    });
-    let gateway = HttpCdslGateway::new(http.clone(), "https://cdsl.local");
-
-    let request = EdisRequest::draft("AB1234", vec![entry("INE467B01", 10)], now());
-    let status = gateway.submit(&request, "070164").await.unwrap();
-    assert!(matches!(status, EdisStatus::Authorized));
-
-    // Wire payload carries client id, request id, TPIN, and entries.
-    let sent = http.sent.lock().await;
-    let payload = sent[0]
-        .json
-        .as_ref()
-        .expect("ed is submit must be a json body");
-    assert_eq!(payload["client_id"], "AB1234");
-    assert_eq!(payload["tpin"], "070164");
-    assert_eq!(payload["request_id"], request.request_id.to_string());
-    assert_eq!(payload["entries"][0]["isin"], "INE467B01");
-    // rust_decimal serializes Decimal entries as exact decimal strings.
-    assert_eq!(payload["entries"][0]["quantity"], "10");
-}
-
-#[tokio::test]
-async fn http_gateway_maps_rejected_with_reason() {
-    let http = Arc::new(ScriptedHttp {
-        reply: Mutex::new(HttpReply {
-            status: 200,
-            body: r#"{"status":"rejected","message":"TPIN invalid"}"#.into(),
-        }),
-        sent: Mutex::new(Vec::new()),
-    });
-    let gateway = HttpCdslGateway::new(http, "https://cdsl.local");
-    let status = gateway
-        .submit(&EdisRequest::draft("AB1234", vec![], now()), "000000")
-        .await
-        .unwrap();
-    match status {
-        EdisStatus::Rejected { reason } => assert_eq!(reason, "TPIN invalid"),
-        other => panic!("expected rejected, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn http_gateway_surfaces_http_failures_as_edis_errors() {
-    let http = Arc::new(ScriptedHttp {
-        reply: Mutex::new(HttpReply {
-            status: 502,
-            body: "bad gateway".into(),
-        }),
-        sent: Mutex::new(Vec::new()),
-    });
-    let gateway = HttpCdslGateway::new(http, "https://cdsl.local");
-    let err = gateway
-        .submit(&EdisRequest::draft("AB1234", vec![], now()), "070164")
-        .await
-        .unwrap_err();
-    match err {
-        AuthError::Edis(detail) => assert!(detail.contains("502")),
-        other => panic!("expected edis error, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn http_gateway_status_poll_uses_check_endpoint() {
-    let http = Arc::new(ScriptedHttp {
-        reply: Mutex::new(HttpReply {
-            status: 200,
-            body: r#"{"status":"submitted"}"#.into(),
-        }),
-        sent: Mutex::new(Vec::new()),
-    });
-    let gateway = HttpCdslGateway::new(http.clone(), "https://cdsl.local");
-    let request = EdisRequest::draft("AB1234", vec![], now());
-    let status = gateway.check(&request).await.unwrap();
-    assert!(matches!(status, EdisStatus::Submitted));
-    let sent = http.sent.lock().await;
-    assert!(sent[0].url.ends_with("/edis/status"));
-    assert_eq!(
-        sent[0].json.as_ref().unwrap()["request_id"],
-        request.request_id.to_string()
-    );
 }

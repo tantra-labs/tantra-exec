@@ -47,9 +47,18 @@ impl BrokerExecutor for MockBrokerExecutor {
     }
 }
 
+fn identity() -> tantra_exec_angelone::AngelOneNetworkIdentity {
+    tantra_exec_angelone::AngelOneNetworkIdentity::parse(
+        "192.0.2.10",
+        "192.0.2.10",
+        "02:00:00:00:00:01",
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn executor_constructs_with_session_tokens() {
-    let executor = AngelOneExecutor::new("client123", "api-key-1", &session_tokens());
+    let executor = AngelOneExecutor::new("client123", "api-key-1", &session_tokens(), identity());
     assert_eq!(executor.name(), "angelone");
     assert_eq!(executor.feed_token(), Some("feed.token"));
     assert!(!executor.is_session_expired(Utc::now()));
@@ -57,7 +66,7 @@ async fn executor_constructs_with_session_tokens() {
 
 #[tokio::test]
 async fn rate_limited_wraps_the_executor() {
-    let executor = AngelOneExecutor::new("client123", "api-key-1", &session_tokens());
+    let executor = AngelOneExecutor::new("client123", "api-key-1", &session_tokens(), identity());
     let limited = executor
         .rate_limited()
         .expect("angelone rate preset exists");

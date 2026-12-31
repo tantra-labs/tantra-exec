@@ -21,6 +21,7 @@ tantra-core.workspace = true
 tantra-market-core.workspace = true
 tantra-exec-auth.workspace = true
 tantra-exec-core.workspace = true
+subtle.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

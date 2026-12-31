@@ -49,12 +49,13 @@
       "delivery": "DELIVERY",
       "intraday": "INTRADAY",
       "normal": "CARRYFORWARD",
-      "mtf": "MTF"
+      "mtf": "MARGIN"
     },
     "inbound": {
       "DELIVERY": "delivery",
       "INTRADAY": "intraday",
       "CARRYFORWARD": "normal",
+      "MARGIN": "mtf",
       "MTF": "mtf"
     },
     "unsupported": ["COVER", "BRACKET", "cover_order", "bracket_order", "CNC", "MIS"]

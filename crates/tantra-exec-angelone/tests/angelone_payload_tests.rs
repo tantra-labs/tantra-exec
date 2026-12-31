@@ -105,7 +105,7 @@ fn sell_side_and_ioc_duration() {
     let payload = build_order_payload(&order.clone().with_product(Product::Mtf)).unwrap();
     assert_eq!(payload["transactiontype"], "SELL");
     assert_eq!(payload["duration"], "IOC");
-    assert_eq!(payload["producttype"], "MTF");
+    assert_eq!(payload["producttype"], "MARGIN");
 }
 
 #[test]

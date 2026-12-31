@@ -164,7 +164,7 @@ fn product_taxonomy_broker_tokens_match_plan() {
     assert_eq!(Product::Delivery.angelone(), Some("DELIVERY"));
     assert_eq!(Product::Intraday.angelone(), Some("INTRADAY"));
     assert_eq!(Product::Normal.angelone(), Some("CARRYFORWARD"));
-    assert_eq!(Product::Mtf.angelone(), Some("MTF"));
+    assert_eq!(Product::Mtf.angelone(), Some("MARGIN"));
 }
 
 #[test]

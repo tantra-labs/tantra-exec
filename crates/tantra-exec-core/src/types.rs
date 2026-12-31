@@ -75,7 +75,7 @@ impl ProductCodes for Product {
             Self::Delivery => Some("DELIVERY"),
             Self::Intraday => Some("INTRADAY"),
             Self::Normal => Some("CARRYFORWARD"),
-            Self::Mtf => Some("MTF"),
+            Self::Mtf => Some("MARGIN"),
             Self::CoverOrder | Self::BracketOrder => None,
         }
     }
@@ -114,7 +114,8 @@ impl ProductCodes for Product {
             "DELIVERY" => Some(Self::Delivery),
             "INTRADAY" => Some(Self::Intraday),
             "CARRYFORWARD" => Some(Self::Normal),
-            "MTF" => Some(Self::Mtf),
+            // SmartAPI spells MTF `MARGIN`; `MTF` kept as an inbound alias.
+            "MARGIN" | "MTF" => Some(Self::Mtf),
             _ => None,
         }
     }

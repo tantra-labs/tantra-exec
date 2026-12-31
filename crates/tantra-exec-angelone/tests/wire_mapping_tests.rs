@@ -108,7 +108,7 @@ fn product_type_round_trip() {
         ("DELIVERY", Product::Delivery),
         ("INTRADAY", Product::Intraday),
         ("CARRYFORWARD", Product::Normal),
-        ("MTF", Product::Mtf),
+        ("MARGIN", Product::Mtf),
     ] {
         assert_eq!(Product::from_angelone(token), Some(product));
         assert_eq!(product.angelone(), Some(token));

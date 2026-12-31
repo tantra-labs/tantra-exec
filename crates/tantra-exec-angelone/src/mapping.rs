@@ -184,6 +184,9 @@ pub const ANGEL_PRODUCT: BrokerEnumMap<Product> = BrokerEnumMap::new(&[
     ("DELIVERY", Product::Delivery),
     ("INTRADAY", Product::Intraday),
     ("CARRYFORWARD", Product::Normal),
+    // SmartAPI spells MTF `MARGIN`. First match wins outbound (`wire_for`);
+    // `MTF` stays as an inbound-only alias.
+    ("MARGIN", Product::Mtf),
     ("MTF", Product::Mtf),
 ]);
 

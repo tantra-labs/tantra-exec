@@ -52,8 +52,18 @@ fn session_tokens() -> SessionTokens {
     }
 }
 
+fn identity() -> tantra_exec_angelone::AngelOneNetworkIdentity {
+    tantra_exec_angelone::AngelOneNetworkIdentity::parse(
+        "192.0.2.10",
+        "192.0.2.10",
+        "02:00:00:00:00:01",
+    )
+    .unwrap()
+}
+
 fn executor(base_url: &str) -> AngelOneExecutor {
-    AngelOneExecutor::new("client123", "api-key-1", &session_tokens()).with_base_url(base_url)
+    AngelOneExecutor::new("client123", "api-key-1", &session_tokens(), identity())
+        .with_base_url(base_url)
 }
 
 fn sample_order() -> OrderRequest {
@@ -141,9 +151,9 @@ fn read_server() -> Router {
         .route(
             "/rest/secure/angelbroking/user/v1/getRMS",
             axum::routing::get(|| async {
-                axum::response::Json(envelope(serde_json::json!([
-                    { "availablecash": "250000.00", "marginused": "75000.00" }
-                ])))
+                axum::response::Json(envelope(serde_json::json!(
+                    { "availablecash": "250000.00", "utiliseddebits": "75000.00", "collateral": "1000.00" }
+                )))
             }),
         )
         .route(
@@ -368,7 +378,7 @@ async fn place_order_invalid_token_message_maps_to_auth() {
 }
 
 #[tokio::test]
-async fn place_order_missing_orderid_is_invalid_request() {
+async fn place_order_missing_orderid_is_ambiguous_outcome() {
     let app = Router::new().route(
         "/rest/secure/angelbroking/order/v1/placeOrder",
         axum::routing::post(|| async { axum::response::Json(envelope(serde_json::json!({}))) }),
@@ -378,7 +388,10 @@ async fn place_order_missing_orderid_is_invalid_request() {
         .place_order(sample_order())
         .await
         .unwrap_err();
-    assert!(matches!(err, BrokerError::InvalidRequest(_)), "got {err:?}");
+    assert!(
+        matches!(err, BrokerError::OutcomeUnknown { .. }),
+        "got {err:?}"
+    );
 }
 
 #[tokio::test]

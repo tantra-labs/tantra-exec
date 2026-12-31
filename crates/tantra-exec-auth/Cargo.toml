@@ -3,7 +3,7 @@ name = "tantra-exec-auth"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Headless broker authentication: zero-dependency RFC 6238 TOTP, secure credential stores, automated login flows, token cache with IST pre-market refresh, and CDSL eDIS pre-authorization"
+description = "Headless broker authentication: RFC 6238 TOTP, secure credential stores, automated login flows, token cache with IST pre-market refresh, and CDSL eDIS pre-authorization"
 
 [features]
 default = []
@@ -14,8 +14,12 @@ keyring = ["dep:keyring"]
 vault = []
 
 [dependencies]
-# RFC 6238 TOTP is implemented from scratch (SHA-1/SHA-256/HMAC/Base32
-# hand-rolled) to keep the headless authentication core dependency-free.
+# Audited RustCrypto / data-encoding primitives (no hand-rolled crypto).
+sha1.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+subtle.workspace = true
+data-encoding.workspace = true
 async-trait.workspace = true
 tantra-core.workspace = true
 zeroize.workspace = true

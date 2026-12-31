@@ -72,7 +72,12 @@ impl EdisRequest {
     }
 }
 
-/// Gateway to the CDSL eDIS authorization endpoint (broker-wrapped).
+/// Port to a broker-wrapped CDSL eDIS authorization endpoint.
+///
+/// Broker-native eDIS/DDPI implementations (Dhan `/v2/edis/*`, and the
+/// Zerodha / Angel One CDSL redirect flows) land with the broker adapters
+/// (tantra-exec plan 0006 Phase 2). A TPIN is never sent by this crate: the
+/// CDSL page collects it from the investor directly.
 #[async_trait]
 pub trait CdslGateway: Send + Sync {
     /// Broker identifier the gateway is registered for.
@@ -92,118 +97,6 @@ pub struct EdisOutcome {
     pub request_id: Uuid,
     /// Status observed by the gateway.
     pub status: EdisStatus,
-}
-
-/// Default HTTP DE gateway talking the CDSL-style JSON contract
-/// (`POST {base}/edis/authorize` with client id + TPIN + entries).
-pub struct HttpCdslGateway {
-    http: Arc<dyn crate::login::AuthHttpClient>,
-    base_url: String,
-}
-
-impl HttpCdslGateway {
-    /// Gateway against the given CDSL base (overridable for WireMock).
-    pub fn new(http: Arc<dyn crate::login::AuthHttpClient>, base_url: impl Into<String>) -> Self {
-        Self {
-            http,
-            base_url: base_url.into(),
-        }
-    }
-}
-
-#[async_trait]
-impl CdslGateway for HttpCdslGateway {
-    fn broker(&self) -> &str {
-        "cdsl"
-    }
-
-    async fn submit(&self, request: &EdisRequest, tpin: &str) -> Result<EdisStatus, AuthError> {
-        let reply = self
-            .http
-            .execute(crate::login::AuthHttpRequest {
-                method: "POST",
-                url: format!("{}/edis/authorize", self.base_url),
-                headers: vec![("Content-Type".into(), "application/json".into())],
-                form: None,
-                json: Some(serde_json::json!({
-                    "client_id": request.client_id,
-                    "request_id": request.request_id.to_string(),
-                    "tpin": tpin,
-                    "entries": request.entries,
-                })),
-            })
-            .await?;
-        ensure_2xx(&reply)?;
-        let json = reply.json().map_err(|e| AuthError::Edis(e.to_string()))?;
-        let status = json
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-        Ok(match status {
-            "authorized" => EdisStatus::Authorized,
-            "submitted" => EdisStatus::Submitted,
-            "rejected" => EdisStatus::Rejected {
-                reason: json
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("dis authorization rejected")
-                    .to_string(),
-            },
-            other => EdisStatus::Errored {
-                detail: format!("unexpected edis status '{other}'"),
-            },
-        })
-    }
-
-    async fn check(&self, request: &EdisRequest) -> Result<EdisStatus, AuthError> {
-        let reply = self
-            .http
-            .execute(crate::login::AuthHttpRequest {
-                method: "POST",
-                url: format!("{}/edis/status", self.base_url),
-                headers: vec![("Content-Type".into(), "application/json".into())],
-                form: None,
-                json: Some(serde_json::json!({
-                    "request_id": request.request_id.to_string(),
-                })),
-            })
-            .await?;
-        ensure_2xx(&reply)?;
-        let json = reply.json().map_err(|e| AuthError::Edis(e.to_string()))?;
-        let status = json
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-        Ok(parse_status(status, &json))
-    }
-}
-
-fn ensure_2xx(reply: &crate::login::HttpReply) -> Result<(), AuthError> {
-    if reply.status >= 400 {
-        return Err(AuthError::Edis(format!(
-            "cdsl rejected request [status {}]: {}",
-            reply.status,
-            reply.truncated()
-        )));
-    }
-    Ok(())
-}
-
-fn parse_status(status: &str, json: &serde_json::Value) -> EdisStatus {
-    match status {
-        "authorized" => EdisStatus::Authorized,
-        "submitted" => EdisStatus::Submitted,
-        "rejected" => EdisStatus::Rejected {
-            reason: json
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("dis authorize rejected")
-                .to_string(),
-        },
-        other => EdisStatus::Errored {
-            detail: format!("unexpected edis status '{other}'"),
-        },
-    }
 }
 
 /// Morning batch pre-authorization engine.

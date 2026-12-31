@@ -113,24 +113,11 @@ pub fn verify_postback_checksum(
     checksum: &str,
 ) -> bool {
     let expected = postback_checksum(api_secret, order_id, order_timestamp);
-    ct_bytes_equal(
-        &expected.into_bytes(),
-        &checksum.to_lowercase().into_bytes(),
-    )
-}
-
-/// Length-checked constant-time byte equality (XOR accumulation).
-const fn ct_bytes_equal(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut acc = 0u8;
-    let mut i = 0;
-    while i < a.len() {
-        acc |= a[i] ^ b[i];
-        i += 1;
-    }
-    acc == 0
+    use subtle::ConstantTimeEq;
+    expected
+        .as_bytes()
+        .ct_eq(checksum.to_lowercase().as_bytes())
+        .into()
 }
 
 /// Kite postback webhook payload (required digest fields mandatory; the rest

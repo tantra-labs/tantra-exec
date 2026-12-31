@@ -18,6 +18,8 @@
 pub mod mapping;
 pub mod ws;
 
+pub use tantra_exec_auth::{AngelOneNetworkIdentity, NetworkIdentityError};
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -139,7 +141,11 @@ fn build_validated_order_payload(validated: &ValidatedOrder) -> Result<Value, Br
         "disclosedquantity": "0",
         "duration": duration,
     });
-    payload["tag"] = Value::String(validated.wire_tag_for_broker("angelone"));
+    // `tag` (legacy key) and SmartAPI's documented `ordertag`: the 20-char
+    // Base32 form of `client_order_id`, echoed back in the order book.
+    let wire_tag = validated.wire_tag_for_broker("angelone");
+    payload["ordertag"] = Value::String(wire_tag.clone());
+    payload["tag"] = Value::String(wire_tag);
     Ok(payload)
 }
 
@@ -301,6 +307,7 @@ pub struct AngelOneExecutor {
     client_code: String,
     api_key: String,
     expires_at: DateTime<Utc>,
+    identity: AngelOneNetworkIdentity,
 }
 
 impl std::fmt::Debug for AngelOneExecutor {
@@ -330,10 +337,15 @@ impl AngelOneExecutor {
     /// resulting [`SessionTokens`] — `access_token` for REST and `feed_token`
     /// for the SmartStream order feed — and records the session expiry so
     /// callers can decide when to re-run the login flow.
+    ///
+    /// `identity` is the validated client network identity sent in the
+    /// `X-ClientLocalIP` / `X-ClientPublicIP` / `X-MACAddress` headers; live
+    /// callers obtain it from [`AngelOneNetworkIdentity::from_env`].
     pub fn new(
         client_code: impl Into<String>,
         api_key: impl Into<String>,
         tokens: &SessionTokens,
+        identity: AngelOneNetworkIdentity,
     ) -> Self {
         let provider: Arc<dyn TokenProvider> = Arc::new(StaticTokenProvider::new(
             tokens.access_token.expose_secret(),
@@ -352,6 +364,7 @@ impl AngelOneExecutor {
             client_code: client_code.into(),
             api_key: api_key.into(),
             expires_at: tokens.expires_at,
+            identity,
         }
     }
 
@@ -360,6 +373,7 @@ impl AngelOneExecutor {
         client_code: impl Into<String>,
         api_key: impl Into<String>,
         token_provider: Arc<dyn TokenProvider>,
+        identity: AngelOneNetworkIdentity,
     ) -> Self {
         Self {
             client: tantra_exec_auth::egress::build_http_client(
@@ -375,6 +389,7 @@ impl AngelOneExecutor {
             client_code: client_code.into(),
             api_key: api_key.into(),
             expires_at: Utc::now(),
+            identity,
         }
     }
 
@@ -459,11 +474,11 @@ impl AngelOneExecutor {
             .bearer_auth(access_token)
             .header("X-ClientCode", &self.client_code)
             .header("X-ApiKey", &self.api_key)
-            .header("X-ClientLocalIP", "127.0.0.1")
-            .header("X-ClientPublicIP", "127.0.0.1")
-            .header("X-MACAddress", "00:00:00:00:00:00")
             .header("X-SourceID", "WEB")
             .header("X-UserType", "USER");
+        for (name, value) in self.identity.headers() {
+            builder = builder.header(name, value);
+        }
         if let Some(body) = body {
             builder = builder
                 .header("Content-Type", "application/json")
@@ -530,6 +545,37 @@ impl AngelOneExecutor {
         }
     }
 
+    /// Resolve a placement whose 200 response carried no `orderid` by looking
+    /// the order up in the order book by its `ordertag`.
+    ///
+    /// Not found (or order book unavailable) is an ambiguous outcome
+    /// ([`BrokerError::OutcomeUnknown`]): the order may or may not be live, so
+    /// it is neither reported as success nor blindly retried.
+    async fn reconcile_placement(
+        &self,
+        wire_tag: &str,
+        client_order_id: Uuid,
+    ) -> Result<String, BrokerError> {
+        let book = self
+            .fetch_order_book()
+            .await
+            .map_err(|e| BrokerError::OutcomeUnknown {
+                client_order_id,
+                message: format!("angelone placeOrder returned no orderid; order book failed: {e}"),
+            })?;
+        book.into_iter()
+            .find(|snapshot| {
+                !snapshot.order_id.is_empty() && snapshot.tag.as_deref() == Some(wire_tag)
+            })
+            .map(|snapshot| snapshot.order_id)
+            .ok_or_else(|| BrokerError::OutcomeUnknown {
+                client_order_id,
+                message: "angelone placeOrder returned no orderid and no order with the \
+                          ordertag is in the order book"
+                    .into(),
+            })
+    }
+
     async fn send_once(
         &self,
         method: reqwest::Method,
@@ -594,6 +640,11 @@ impl AngelOneExecutor {
             return Err(BrokerError::Rejected(message));
         }
 
+        if ambiguous_on_io_err.is_some() && text.trim().is_empty() {
+            // Placement acknowledged with an empty 200 body: no `orderid`, so
+            // the caller reconciles through the order book (`ordertag`).
+            return Ok(Value::Null);
+        }
         let envelope: Value = serde_json::from_str(&text)
             .map_err(|e| BrokerError::Transport(format!("angelone {path} envelope decode: {e}")))?;
         let ok = envelope
@@ -666,6 +717,7 @@ impl BrokerExecutor for AngelOneExecutor {
 
     async fn place_validated_order(&self, order: ValidatedOrder) -> Result<OrderAck, BrokerError> {
         let payload = build_validated_order_payload(&order)?;
+        let wire_tag = order.wire_tag_for_broker("angelone");
         let req = order.into_inner();
         let data = self
             .call_with_idempotency(
@@ -675,13 +727,13 @@ impl BrokerExecutor for AngelOneExecutor {
                 Some(req.client_order_id.as_uuid()),
             )
             .await?;
-        let order_id = data
-            .get("orderid")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| {
-                BrokerError::InvalidRequest("angelone placeOrder returned no orderid".into())
-            })?;
+        let order_id = match data.get("orderid").and_then(Value::as_str) {
+            Some(id) if !id.is_empty() => id.to_string(),
+            _ => {
+                self.reconcile_placement(&wire_tag, req.client_order_id.as_uuid())
+                    .await?
+            }
+        };
         let ack = OrderAck {
             order_id,
             client_order_id: req.client_order_id,
@@ -874,26 +926,21 @@ impl BrokerExecutor for AngelOneExecutor {
 
     async fn fetch_margins(&self) -> Result<BrokerMargins, BrokerError> {
         let data = self.call(reqwest::Method::GET, RMS_PATH, None).await?;
-        let rows: &[Value] = data.as_array().map(Vec::as_slice).unwrap_or(&[]);
-        let Some(row) = rows.first() else {
-            return Ok(BrokerMargins {
-                available_cash: Money::zero_inr(),
-                used_margin: Money::zero_inr(),
-                collateral: Money::zero_inr(),
-            });
+        let object = data.as_object().ok_or_else(|| {
+            BrokerError::Transport("angelone getRMS data is not an object".into())
+        })?;
+        let money = |keys: &[&str]| -> Option<Money> {
+            keys.iter()
+                .find_map(|key| object.get(*key).and_then(wire::decimal_from_json))
+                .map(Money::inr)
         };
+        let available_cash = money(&["availablecash"]).ok_or_else(|| {
+            BrokerError::Transport("angelone getRMS data missing availablecash".into())
+        })?;
         Ok(BrokerMargins {
-            available_cash: Money::inr(
-                row.get("availablecash")
-                    .and_then(wire::decimal_from_json)
-                    .unwrap_or(rust_decimal::Decimal::ZERO),
-            ),
-            used_margin: Money::inr(
-                row.get("marginused")
-                    .and_then(wire::decimal_from_json)
-                    .unwrap_or(rust_decimal::Decimal::ZERO),
-            ),
-            collateral: Money::zero_inr(),
+            available_cash,
+            used_margin: money(&["utiliseddebits", "marginused"]).unwrap_or_else(Money::zero_inr),
+            collateral: money(&["collateral"]).unwrap_or_else(Money::zero_inr),
         })
     }
 

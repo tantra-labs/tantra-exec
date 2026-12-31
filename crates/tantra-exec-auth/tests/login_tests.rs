@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
+use tantra_exec_auth::AngelOneNetworkIdentity;
 use tantra_exec_auth::credentials::BrokerCredentials;
 use tantra_exec_auth::crypto::{angelone_password_b64, base64_encode, sha256};
 use tantra_exec_auth::error::AuthError;
@@ -258,7 +259,7 @@ async fn angelone_flow_hashes_password_and_keeps_feed_token() {
     }"#
         .into(),
     ]));
-    let flow = AngelOneSmartLogin::new(http.clone() as Arc<dyn AuthHttpClient>);
+    let flow = AngelOneSmartLogin::new(http.clone() as Arc<dyn AuthHttpClient>, identity());
     let tokens = flow.login(&creds(), now()).await.unwrap();
 
     assert_eq!(tokens.access_token.expose_secret(), "jwt-9");
@@ -282,7 +283,17 @@ async fn angelone_flow_hashes_password_and_keeps_feed_token() {
         .code_at(now().timestamp() as u64);
     assert_eq!(payload["totp"], serde_json::json!(totp));
 
-    // SmartAPI header contract.
+    // SmartAPI header contract, including the configured network identity.
+    for (name, value) in [
+        ("X-ClientLocalIP", "192.0.2.10"),
+        ("X-ClientPublicIP", "192.0.2.10"),
+        ("X-MACAddress", "02:00:00:00:00:01"),
+    ] {
+        assert!(
+            sent[0].headers.iter().any(|(k, v)| k == name && v == value),
+            "missing {name}={value}"
+        );
+    }
     assert!(
         sent[0]
             .headers
@@ -300,12 +311,16 @@ async fn angelone_flow_hashes_password_and_keeps_feed_token() {
     assert_eq!(tokens.expires_at, next_ist_run(now(), 3, 30));
 }
 
+fn identity() -> AngelOneNetworkIdentity {
+    AngelOneNetworkIdentity::parse("192.0.2.10", "192.0.2.10", "02:00:00:00:00:01").unwrap()
+}
+
 #[tokio::test]
 async fn angelone_status_false_is_a_protocol_error_with_code() {
     let http = MockHttp::with_bodies(vec![
         r#"{"status":false,"message":"Invalid totp","errorCode":"AB1004"}"#.into(),
     ]);
-    let flow = AngelOneSmartLogin::new(Arc::new(http));
+    let flow = AngelOneSmartLogin::new(Arc::new(http), identity());
     let err = flow.login(&creds(), now()).await.unwrap_err();
     match err {
         AuthError::Protocol { broker, detail } => {
@@ -322,7 +337,7 @@ async fn angelone_requires_password() {
         password: Default::default(),
         ..creds()
     };
-    let flow = AngelOneSmartLogin::new(Arc::new(MockHttp::with_bodies(vec![])));
+    let flow = AngelOneSmartLogin::new(Arc::new(MockHttp::with_bodies(vec![])), identity());
     let err = flow.login(&c, now()).await.unwrap_err();
     assert!(matches!(err, AuthError::Config(_)));
 }

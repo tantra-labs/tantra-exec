@@ -1,8 +1,10 @@
-//! Zero-dependency RFC 6238 TOTP (time-based one-time password).
+//! RFC 6238 TOTP (time-based one-time password).
 //!
 //! Supports HMAC-SHA1 and HMAC-SHA256 over Base32-encoded secrets, the
 //! standard 30-second step, and configurable digit counts. Broker authenticator
 //! apps (Zerodha Kite, Upstox, Angel One) default to 6-digit SHA-1 TOTP.
+
+use data_encoding::BASE32_NOPAD;
 
 use crate::crypto::{hmac_sha1, hmac_sha256};
 use crate::error::AuthError;
@@ -141,55 +143,31 @@ impl Totp {
     }
 }
 
-/// RFC 4648 Base32 alphabet.
-const B32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+/// RFC 4648 Base32 (no padding) tolerating non-zero trailing bits, as
+/// authenticator seeds in the wild are not always canonical.
+fn lenient_base32() -> &'static data_encoding::Encoding {
+    static ENC: std::sync::LazyLock<data_encoding::Encoding> = std::sync::LazyLock::new(|| {
+        let mut spec = BASE32_NOPAD.specification();
+        spec.check_trailing_bits = false;
+        spec.encoding().unwrap_or(BASE32_NOPAD)
+    });
+    &ENC
+}
 
 /// Decode a Base32 string to raw bytes. Accepts lowercase input, ignores
 /// whitespace and optional `=` padding; rejects invalid characters.
 pub fn base32_decode(input: &str) -> Result<Vec<u8>, String> {
-    let mut buf: Vec<u8> = Vec::with_capacity(input.len());
-    for c in input.chars() {
-        if c == '=' || c.is_whitespace() {
-            continue;
-        }
-        let up = c.to_ascii_uppercase();
-        let idx = B32.iter().position(|b| *b as char == up);
-        match idx {
-            Some(i) => buf.push(i as u8),
-            None => return Err(format!("illegal Base32 character '{c}'")),
-        }
-    }
-
-    let mut out = Vec::with_capacity(buf.len() * 5 / 8);
-    let mut acc: u32 = 0;
-    let mut bits = 0u32;
-    for symbol in buf {
-        acc = (acc << 5) | symbol as u32;
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    // bits < 8 remainder is discardable padding (RFC 4648 allows ignoring it).
-    Ok(out)
+    let cleaned: String = input
+        .chars()
+        .filter(|c| *c != '=' && !c.is_whitespace())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    lenient_base32()
+        .decode(cleaned.as_bytes())
+        .map_err(|e| format!("illegal Base32 input: {e}"))
 }
 
 /// Encode bytes as Base32 (padding-free, uppercase).
 pub fn base32_encode(data: &[u8]) -> String {
-    let mut out = String::new();
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for byte in data.iter().copied() {
-        acc = (acc << 8) | byte as u32;
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            out.push(B32[((acc >> bits) & 0x1f) as usize] as char);
-        }
-    }
-    if bits > 0 {
-        out.push(B32[((acc << (5 - bits)) & 0x1f) as usize] as char);
-    }
-    out
+    BASE32_NOPAD.encode(data)
 }

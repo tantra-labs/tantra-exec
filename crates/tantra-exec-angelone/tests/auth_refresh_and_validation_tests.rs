@@ -151,6 +151,15 @@ fn sample_order() -> OrderRequest {
     )
 }
 
+fn identity() -> tantra_exec_angelone::AngelOneNetworkIdentity {
+    tantra_exec_angelone::AngelOneNetworkIdentity::parse(
+        "192.0.2.10",
+        "192.0.2.10",
+        "02:00:00:00:00:01",
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn rest_401_and_403_trigger_single_refresh_and_retry_once() {
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -187,7 +196,7 @@ async fn rest_401_and_403_trigger_single_refresh_and_retry_once() {
         vec!["ao-stale", "ao-fresh"],
         vec!["feed-1"],
     ));
-    let exec = AngelOneExecutor::with_token_provider("client", "key", provider.clone())
+    let exec = AngelOneExecutor::with_token_provider("client", "key", provider.clone(), identity())
         .with_base_url(base);
 
     let health = exec.health_check().await.expect("retry succeeds");
@@ -205,7 +214,7 @@ async fn rest_refresh_failure_surfaces_auth_error() {
     );
     let base = spawn_mock(app).await;
     let provider = Arc::new(RotatingTestProvider::failing("ao-dead"));
-    let exec = AngelOneExecutor::with_token_provider("client", "key", provider.clone())
+    let exec = AngelOneExecutor::with_token_provider("client", "key", provider.clone(), identity())
         .with_base_url(base);
 
     let err = exec.place_order(sample_order()).await.unwrap_err();
@@ -373,7 +382,7 @@ async fn place_validated_order_rate_limited_and_redacted_debug() {
         expires_at: Utc::now() + chrono::Duration::hours(4),
     };
     let spec = InstrumentSpec::new(Decimal::new(5, 2), 5).unwrap();
-    let raw_exec = AngelOneExecutor::new("c1", "k1", &tokens)
+    let raw_exec = AngelOneExecutor::new("c1", "k1", &tokens, identity())
         .with_base_url(base)
         .with_instrument_spec(
             InstrumentId::try_new(Exchange::Nse, "INFY")

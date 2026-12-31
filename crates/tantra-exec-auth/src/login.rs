@@ -20,6 +20,7 @@ use std::sync::Arc;
 use crate::credentials::BrokerCredentials;
 use crate::crypto;
 use crate::error::AuthError;
+use crate::network_identity::AngelOneNetworkIdentity;
 use crate::tokens::SessionTokens;
 
 /// HTTP request description issued to [`AuthHttpClient`].
@@ -569,33 +570,47 @@ impl Default for AngelOneLoginConfig {
 pub struct AngelOneSmartLogin {
     http: Arc<dyn AuthHttpClient>,
     cfg: AngelOneLoginConfig,
+    identity: AngelOneNetworkIdentity,
 }
 
 impl AngelOneSmartLogin {
-    /// Flow with the official endpoints.
-    pub fn new(http: Arc<dyn AuthHttpClient>) -> Self {
+    /// Flow with the official endpoints and the registered network identity.
+    pub fn new(http: Arc<dyn AuthHttpClient>, identity: AngelOneNetworkIdentity) -> Self {
         Self {
             http,
             cfg: AngelOneLoginConfig::default(),
+            identity,
         }
     }
 
     /// Flow against custom endpoints (WireMock conformance).
-    pub fn with_config(http: Arc<dyn AuthHttpClient>, cfg: AngelOneLoginConfig) -> Self {
-        Self { http, cfg }
+    pub fn with_config(
+        http: Arc<dyn AuthHttpClient>,
+        cfg: AngelOneLoginConfig,
+        identity: AngelOneNetworkIdentity,
+    ) -> Self {
+        Self {
+            http,
+            cfg,
+            identity,
+        }
     }
 
-    fn headers(creds: &BrokerCredentials) -> Result<Vec<(String, String)>, AuthError> {
-        Ok(vec![
+    fn headers(&self, creds: &BrokerCredentials) -> Result<Vec<(String, String)>, AuthError> {
+        let mut headers = vec![
             ("Content-Type".into(), "application/json".into()),
             ("Accept".into(), "application/json".into()),
             ("X-UserType".into(), "USER".into()),
             ("X-SourceID".into(), "WEB".into()),
-            ("X-ClientLocalIP".into(), "127.0.0.1".into()),
-            ("X-ClientPublicIP".into(), "127.0.0.1".into()),
-            ("X-MACAddress".into(), "00:00:00:00:00:00".into()),
             ("X-PrivateKey".into(), creds.api_key.clone()),
-        ])
+        ];
+        headers.extend(
+            self.identity
+                .headers()
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value)),
+        );
+        Ok(headers)
     }
 }
 
@@ -623,7 +638,7 @@ impl LoginFlow for AngelOneSmartLogin {
         let totp_code = creds.totp_code_at(now.timestamp() as u64)?;
         let password_b64 = crypto::angelone_password_b64(creds.password.expose_secret())?;
 
-        let headers = Self::headers(creds)?;
+        let headers = self.headers(creds)?;
         let reply = self
             .http
             .execute(AuthHttpRequest {
