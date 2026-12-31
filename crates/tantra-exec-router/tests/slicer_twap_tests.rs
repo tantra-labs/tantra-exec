@@ -90,7 +90,7 @@ fn equal_split_matches_slices_and_freeze_lifts_leg_count() {
     // requested 3 slices.
     let lifted = config(3, Duration::from_secs(30), Duration::from_millis(10));
     let mut parent = parent_request(9000);
-    parent.instrument = InstrumentId::try_new(parent.instrument.exchange(), "BANKNIFTY").unwrap();
+    parent.instrument = InstrumentId::try_new(tantra_core::Exchange::Nfo, "BANKNIFTY").unwrap();
     let plan = TwapPlan::build(&parent, &lifted, &catalog, start, 7).unwrap();
     assert_eq!(plan.legs.len(), 10, "freeze 900 forces ⌈9000/900⌉ legs");
     for leg in &plan.legs {
@@ -137,13 +137,13 @@ fn twap_plan_reads_freeze_limits_from_shared_risk_engine() {
     let start = DateTime::from_timestamp(1_735_000_000, 0).unwrap();
     let mut limits = RiskLimits::default();
     limits.freeze_limits.insert(
-        InstrumentId::try_new(Exchange::Nse, "NIFTY").unwrap(),
+        InstrumentId::try_new(Exchange::Nfo, "NIFTY").unwrap(),
         Quantity::from_u64(1800),
     );
     let engine = SharedRiskEngine::new(RiskEngine::new(limits, OtrConfig::default()));
 
     let mut parent = parent_request(3601);
-    parent.instrument = InstrumentId::try_new(Exchange::Nse, "NIFTY").unwrap();
+    parent.instrument = InstrumentId::try_new(Exchange::Nfo, "NIFTY").unwrap();
     let plan = TwapPlan::build(
         &parent,
         &config(1, Duration::from_secs(60), Duration::ZERO),

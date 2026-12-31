@@ -212,10 +212,23 @@ async fn find_by_client_order_id_reconciles_via_kite_wire_tag() {
     assert_eq!(found.order_id, "220119000999888");
 }
 
+/// Order book mock listing the two orders the modify/cancel tests touch (variety `regular`).
+async fn order_book_with_variety() -> Json<Value> {
+    let row = |id: &str| {
+        json!({
+            "order_id": id, "exchange": "NSE", "tradingsymbol": "RELIANCE",
+            "transaction_type": "BUY", "status": "OPEN", "product": "MIS",
+            "order_type": "LIMIT", "variety": "regular", "quantity": 1
+        })
+    };
+    Json(json!({"status":"success","data":[row("201230000456789"), row("220119000332528")]}))
+}
+
 #[tokio::test]
 async fn modify_and_cancel_hit_verb_route() {
     let logged: Logged = Arc::new(Mutex::new(Vec::new()));
     let modify_app = Router::new()
+        .route("/orders", get(order_book_with_variety))
         .route(
             "/orders/regular/:order_id",
             put(
@@ -246,12 +259,14 @@ async fn modify_and_cancel_hit_verb_route() {
     assert_eq!(obj["form"]["price"], "1990.55");
     assert_eq!(obj["form"]["quantity"], "3");
 
-    let cancel_app = Router::new().route(
-        "/orders/regular/:order_id",
-        delete(|Path(order_id): Path<String>| async move {
-            Json(json!({"status":"success","data":{"order_id": order_id}}))
-        }),
-    );
+    let cancel_app = Router::new()
+        .route("/orders", get(order_book_with_variety))
+        .route(
+            "/orders/regular/:order_id",
+            delete(|Path(order_id): Path<String>| async move {
+                Json(json!({"status":"success","data":{"order_id": order_id}}))
+            }),
+        );
     let base2 = spawn_mock(cancel_app).await;
     let cancel_executor = ZerodhaExecutor::with_base_url("k", "t", base2);
     cancel_executor
@@ -406,7 +421,7 @@ async fn margins_sum_utilised_buckets() {
                     },
                     "commodity": {
                         "available": {"cash": 1000},
-                        "utilised": {"debits": 0}
+                        "utilised": {"debits": 100.25}
                     }
                 }
             }))
@@ -418,13 +433,13 @@ async fn margins_sum_utilised_buckets() {
     let margins = executor.fetch_margins().await.expect("margins");
     assert_eq!(
         margins.available_cash.amount() * Decimal::from(100),
-        Decimal::from(234_040),
-        "exactly 2340.40"
+        Decimal::from(334_040),
+        "equity 2340.40 + commodity 1000"
     );
     assert_eq!(
         margins.used_margin.amount() * Decimal::from(100),
-        Decimal::from(275_075),
-        "exactly 2750.75 (debits + margins)"
+        Decimal::from(285_100),
+        "2750.75 equity (debits + margins) + 100.25 commodity"
     );
     assert_eq!(margins.collateral.amount(), Decimal::from(15_000));
 }

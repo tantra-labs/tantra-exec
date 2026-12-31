@@ -38,8 +38,8 @@ fn loads_nse_style_csv_with_case_insensitive_columns() {
     assert_eq!(sbin_limit.freeze_quantity, 1000);
     assert_eq!(sbin_limit.lot_size, Some(1));
 
-    // NFO rows canonicalize under the NSE umbrella exchange.
-    let nifty = InstrumentId::try_new(Exchange::Nse, "NIFTY").unwrap();
+    // NFO rows stay under the NFO exchange (gap 0022).
+    let nifty = InstrumentId::try_new(Exchange::Nfo, "NIFTY").unwrap();
     assert_eq!(catalog.slicing_limit(&nifty).unwrap().freeze_quantity, 1800);
 
     // Token lookup wins over a symbol miss even in mixed case.
@@ -137,7 +137,7 @@ fn bundled_index_constants_match_the_sebi_plan() {
         ("MIDCPNIFTY", 1800, Some(75)),
     ] {
         let limit = catalog
-            .slicing_limit(&InstrumentId::try_new(Exchange::Nse, symbol).unwrap())
+            .slicing_limit(&InstrumentId::try_new(Exchange::Nfo, symbol).unwrap())
             .unwrap_or_else(|| panic!("{symbol} lookup"));
         assert_eq!(limit.freeze_quantity, freeze, "{symbol} freeze");
         assert_eq!(limit.lot_size, lot, "{symbol} lot");
@@ -154,7 +154,7 @@ fn default_freeze_applies_when_no_record_matches() {
     // Known instrument → record limit; unknown → default.
     assert_eq!(
         catalog
-            .slicing_limit(&InstrumentId::try_new(Exchange::Nse, "NIFTY").unwrap())
+            .slicing_limit(&InstrumentId::try_new(Exchange::Nfo, "NIFTY").unwrap())
             .unwrap()
             .freeze_quantity,
         1800

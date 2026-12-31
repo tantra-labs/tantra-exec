@@ -229,6 +229,7 @@ async fn modify_reads_details_then_patches() {
                             "order_id": order_id,
                             "quantity": 10,
                             "product": "D",
+                            "validity": "DAY",
                             "order_type": "LIMIT",
                             "transaction_type": "BUY",
                             "price": "1550.00",
@@ -593,6 +594,7 @@ async fn modify_with_product(product: Option<&'static str>) -> (Result<(), Broke
                 let mut row = json!({
                     "order_id": order_id,
                     "quantity": 10,
+                    "validity": "DAY",
                     "order_type": "LIMIT",
                     "transaction_type": "BUY",
                     "price": "1550.00",

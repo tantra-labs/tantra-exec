@@ -188,6 +188,9 @@ pub struct KitePostback {
     pub fees: WireFeeFields,
 }
 
+/// Per-order cumulative fill state: `(filled_quantity, last cumulative average price)`.
+pub type FillProgress = (u64, Option<Price>);
+
 /// Decode a postback JSON body into canonical events, verifying each
 /// checksum and tracking cumulative fills for delta computation.
 ///
@@ -196,7 +199,7 @@ pub struct KitePostback {
 pub fn decode_postback_payload(
     payload: &Value,
     api_secret: &str,
-    fills: &mut HashMap<String, u64>,
+    fills: &mut HashMap<String, FillProgress>,
     correlation: PostbackCorrelation<'_>,
 ) -> Result<Vec<BrokerExecutionEvent>, BrokerError> {
     decode_postback_payload_with_fees(payload, api_secret, fills, correlation, None)
@@ -207,7 +210,7 @@ pub fn decode_postback_payload(
 pub fn decode_postback_payload_with_fees(
     payload: &Value,
     api_secret: &str,
-    fills: &mut HashMap<String, u64>,
+    fills: &mut HashMap<String, FillProgress>,
     correlation: PostbackCorrelation<'_>,
     fee_estimator: Option<&dyn FeeSchedulePort>,
 ) -> Result<Vec<BrokerExecutionEvent>, BrokerError> {
@@ -246,7 +249,7 @@ fn verify_postback(pb: &KitePostback, api_secret: &str) -> Result<(), BrokerErro
 /// Translate one verified postback into zero or one canonical event.
 fn postback_to_event(
     pb: &KitePostback,
-    fills: &mut HashMap<String, u64>,
+    fills: &mut HashMap<String, FillProgress>,
     correlation: PostbackCorrelation<'_>,
     fee_estimator: Option<&dyn FeeSchedulePort>,
 ) -> Option<BrokerExecutionEvent> {
@@ -263,7 +266,11 @@ fn postback_to_event(
                 .and_then(tantra_exec_core::wire::integer_from_json)
                 .unwrap_or(0);
             let filled = filled.max(0) as u64;
-            let prev = fills.insert(pb.order_id.clone(), filled).unwrap_or(0);
+            let cum_price = position_price(pb.average_price.as_ref(), pb.price.as_ref());
+            let previous = fills.get(&pb.order_id).copied().unwrap_or((0, None));
+            let (prev, prev_avg) = previous;
+            let stored = (filled, cum_price.or(prev_avg));
+            fills.insert(pb.order_id.clone(), stored);
             if status == "COMPLETE" {
                 // Terminal: drop the delta tracker; a replayed COMPLETE
                 // re-emits the same fill id, deduped downstream.
@@ -295,12 +302,18 @@ fn postback_to_event(
             if status == "COMPLETE" {
                 forget_correlation(&pb.order_id, correlation);
             }
-            let Some(price) = position_price(pb.average_price.as_ref(), pb.price.as_ref()) else {
+            let Some(cum_price) = cum_price else {
                 tracing::warn!(order_id = %pb.order_id, "postback fill has no average or limit price; dropping malformed update");
                 return None;
             };
+            let Some(price) =
+                tantra_exec_core::incremental_fill_price(prev, prev_avg, filled, cum_price)
+            else {
+                tracing::warn!(order_id = %pb.order_id, "postback fill has inconsistent cumulative average; dropping update");
+                return None;
+            };
             let instrument = InstrumentId::try_new(
-                exchange_of(pb.exchange.as_deref()),
+                exchange_of(pb.exchange.as_deref())?,
                 pb.tradingsymbol.clone().unwrap_or_default(),
             )
             .ok()?;
@@ -402,8 +415,16 @@ fn resolve_client_id(
     }
 }
 
-fn exchange_of(exchange: Option<&str>) -> tantra_core::Exchange {
-    crate::mapping::exchange(exchange.unwrap_or_default())
+fn exchange_of(exchange: Option<&str>) -> Option<tantra_core::Exchange> {
+    let token = exchange.unwrap_or_default();
+    let mapped = crate::mapping::exchange(token);
+    if mapped.is_none() {
+        tracing::warn!(
+            exchange = token,
+            "zerodha postback with unsupported exchange"
+        );
+    }
+    mapped
 }
 
 fn side_of(transaction_type: Option<&str>) -> OrderSide {

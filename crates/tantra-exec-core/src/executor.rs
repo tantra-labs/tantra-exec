@@ -306,10 +306,35 @@ pub struct RiskGatedExecutor<E: BrokerExecutor> {
     risk_engine: tantra_risk::SharedRiskEngine,
     resting: std::sync::Mutex<RestingOrders>,
     brackets: std::sync::Mutex<GatedBrackets>,
-    /// Held by every placement until the broker answered, so an exit's position check never
-    /// misses an order still on its way to the broker, and two exits never close the same
-    /// quantity.
-    exits: Mutex<()>,
+    /// Per-`(instrument, product)` gate serialising the check-and-reserve section only
+    /// (never held across the broker's placement call), so two exits never close the same
+    /// quantity while placements on other keys proceed concurrently.
+    exits: std::sync::Mutex<HashMap<PlacementKey, Arc<Mutex<()>>>>,
+    /// Quantity of orders dispatched to the broker but not yet answered, so an exit's
+    /// position check never misses an order still on its way to the broker.
+    in_flight: std::sync::Mutex<HashMap<(PlacementKey, OrderSide), Decimal>>,
+}
+
+/// Serialisation key for placements: `(instrument, product)`.
+type PlacementKey = (InstrumentId, Product);
+
+/// Drops an in-flight reservation when the placement answered or failed.
+struct Reservation<'a> {
+    in_flight: &'a std::sync::Mutex<HashMap<(PlacementKey, OrderSide), Decimal>>,
+    key: (PlacementKey, OrderSide),
+    quantity: Decimal,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(held) = map.get_mut(&self.key) {
+            *held -= self.quantity;
+            if *held <= Decimal::ZERO {
+                map.remove(&self.key);
+            }
+        }
+    }
 }
 
 impl<E: BrokerExecutor> RiskGatedExecutor<E> {
@@ -320,7 +345,8 @@ impl<E: BrokerExecutor> RiskGatedExecutor<E> {
             risk_engine,
             resting: std::sync::Mutex::new(RestingOrders::default()),
             brackets: std::sync::Mutex::new(GatedBrackets::default()),
-            exits: Mutex::new(()),
+            exits: std::sync::Mutex::new(HashMap::new()),
+            in_flight: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -352,16 +378,49 @@ impl<E: BrokerExecutor> RiskGatedExecutor<E> {
     /// reports as held (less same-side orders still working) passes through
     /// [`tantra_risk::RiskEngine::check_order_reducing`]; only that refusal path reads the
     /// broker. An order carries no product, so an instrument held in more than one product
-    /// cannot be closed this way. Placements are serialised.
+    /// cannot be closed this way. Placements on the same `(instrument, product)` are
+    /// serialised through the check-and-reserve section; the lock is released before the
+    /// broker call, and the reservation is rolled back when the broker answers or errs.
     pub async fn place_order(&self, req: OrderRequest) -> Result<OrderAck, BrokerError> {
-        let _placing = self.exits.lock().await;
+        let key: PlacementKey = (req.instrument.clone(), req.product);
+        let gate = {
+            let mut exits = self.exits.lock().unwrap_or_else(|e| e.into_inner());
+            if exits.len() > 4096 {
+                exits.retain(|_, g| Arc::strong_count(g) > 1);
+            }
+            exits.entry(key.clone()).or_default().clone()
+        };
+        let placing = gate.lock().await;
+        let reservation = self.check_and_reserve(&req, &key).await?;
+        drop(placing);
+        let instrument = req.instrument.clone();
+        let algo_id = req.algo_id.to_string();
+
+        // 2. Dispatch to Broker (no gate lock held; reservation rolls back on drop).
+        let result = self.inner.place_order(req).await;
+        drop(reservation);
+        let ack = result?;
+        // A broker-rejected order never rests, so it cannot be modified later.
+        if ack.status != OrderStatus::Rejected {
+            self.resting_lock()
+                .insert(ack.order_id.clone(), (instrument, algo_id));
+        }
+        Ok(ack)
+    }
+
+    /// Run the risk gate and reserve the order's quantity as in flight.
+    async fn check_and_reserve(
+        &self,
+        req: &OrderRequest,
+        key: &PlacementKey,
+    ) -> Result<Reservation<'_>, BrokerError> {
         let now = Utc::now();
 
         // 1. Mandatory Pre-Trade Risk Gate Evaluation. A refusal a closing order could lift
         // is not recorded until it is known whether the order closes.
         let first = self.risk_engine.with(|engine| {
             engine
-                .check_order_deferring_exit(&req, now)
+                .check_order_deferring_exit(req, now)
                 .map_err(Box::new)
         });
         if let Err(gate) = first {
@@ -369,11 +428,11 @@ impl<E: BrokerExecutor> RiskGatedExecutor<E> {
                 tantra_risk::GateRefusal::Final(refusal) => return Err(BrokerError::from(refusal)),
                 tantra_risk::GateRefusal::LiftableByExit(deferred) => deferred,
             };
-            match tokio::time::timeout(EXIT_CHECK_TIMEOUT, self.closable(&req)).await {
+            match tokio::time::timeout(EXIT_CHECK_TIMEOUT, self.closable(req)).await {
                 Ok(Ok(room)) if req.quantity.as_decimal() <= room => {
                     self.risk_engine.with(|engine| {
                         engine
-                            .check_order_reducing(&req, now)
+                            .check_order_reducing(req, now)
                             .map_err(BrokerError::from)
                     })?;
                 }
@@ -386,22 +445,24 @@ impl<E: BrokerExecutor> RiskGatedExecutor<E> {
             }
         }
 
-        let instrument = req.instrument.clone();
-        let algo_id = req.algo_id.to_string();
-
-        // 2. Dispatch to Broker
-        let ack = self.inner.place_order(req).await?;
-        // A broker-rejected order never rests, so it cannot be modified later.
-        if ack.status != OrderStatus::Rejected {
-            self.resting_lock()
-                .insert(ack.order_id.clone(), (instrument, algo_id));
-        }
-        Ok(ack)
+        let quantity = req.quantity.as_decimal();
+        let side_key = (key.clone(), req.side);
+        *self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(side_key.clone())
+            .or_insert(Decimal::ZERO) += quantity;
+        Ok(Reservation {
+            in_flight: &self.in_flight,
+            key: side_key,
+            quantity,
+        })
     }
 
     /// The quantity `order` may close at the broker now: the position on the side it closes,
-    /// less the unfilled rest of same-side working orders; never below zero. Zero when the
-    /// instrument is held in more than one product. The order book is read first, so an exit
+    /// less the unfilled rest of same-side working orders and in-flight placements, all scoped to
+    /// `order.product`; never below zero. The order book is read first, so an exit
     /// filling between the reads errs on the safe side.
     async fn closable(&self, order: &OrderRequest) -> Result<Decimal, BrokerError> {
         let working: Decimal = self
@@ -410,22 +471,35 @@ impl<E: BrokerExecutor> RiskGatedExecutor<E> {
             .await?
             .iter()
             .filter(|o| {
-                o.instrument == order.instrument && o.side == order.side && !o.status.is_terminal()
+                o.instrument == order.instrument
+                    && o.side == order.side
+                    && !o.status.is_terminal()
+                    // An order the broker reports without a product is counted (safe side).
+                    && o.product.is_none_or(|p| p == order.product)
             })
             .map(|o| (o.quantity.as_decimal() - o.filled_quantity.as_decimal()).max(Decimal::ZERO))
             .sum();
+        // Orders dispatched but not yet answered (this order's own reservation excluded:
+        // it is taken only after the check passes).
+        let in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&((order.instrument.clone(), order.product), order.side))
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let working = working + in_flight;
         let positions: Vec<BrokerPosition> = self
             .inner
             .fetch_positions()
             .await?
             .into_iter()
             .filter(|p| {
-                p.instrument == order.instrument && p.side != crate::types::PositionSide::Flat
+                p.instrument == order.instrument
+                    && p.product == order.product
+                    && p.side != crate::types::PositionSide::Flat
             })
             .collect();
-        if positions.iter().any(|p| p.product != positions[0].product) {
-            return Ok(Decimal::ZERO);
-        }
         let net: Decimal = positions
             .iter()
             .map(|p| match p.side {

@@ -14,7 +14,7 @@ use tantra_exec_router::slicer::plan_against_limit;
 fn make_req(qty: u64) -> OrderRequest {
     OrderRequest::with_id(
         tantra_core::uuid::Uuid::from_u128(1),
-        InstrumentId::try_new(Exchange::Nse, "NIFTY").unwrap(),
+        InstrumentId::try_new(Exchange::Nfo, "NIFTY").unwrap(),
         OrderSide::Buy,
         OrderType::Limit(Price::from_rupees("22000.00").unwrap()),
         Quantity::from_u64(qty),

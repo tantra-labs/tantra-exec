@@ -229,6 +229,55 @@ impl ZerodhaExecutor {
         Self::build_validated_order_payload(&validated, validity_ttl_minutes)
     }
 
+    /// Look up the Kite `variety` of an open order from the order book.
+    ///
+    /// Kite routes modify/cancel by `/orders/{variety}/{order_id}`; the
+    /// executor trait carries only the order id, so the variety is read from
+    /// `GET /orders` (`OrderNotFound` when the order is not in the book).
+    async fn lookup_order_variety(&self, order_id: &str) -> Result<&'static str, BrokerError> {
+        let value = self.get_kite("/orders").await?;
+        let orders: Vec<KiteOrder> = Self::kite_data(value)?;
+        let order = orders
+            .iter()
+            .find(|o| o.order_id == order_id)
+            .ok_or_else(|| BrokerError::OrderNotFound(order_id.to_string()))?;
+        mapping::kite_variety_token(order.variety.as_deref().unwrap_or("regular"))
+    }
+
+    /// Convert MCX unit quantities into Kite contract (lot) counts.
+    ///
+    /// Kite MCX quantities are lots. The lot size must come from an explicit
+    /// [`InstrumentSpec`] registered with [`Self::with_instrument_spec`]; no
+    /// lot size is ever guessed (gap 0022).
+    fn apply_mcx_contracts(
+        &self,
+        instrument: InstrumentId,
+        form: &mut HashMap<&'static str, String>,
+    ) -> Result<(), BrokerError> {
+        if instrument.exchange() != tantra_core::Exchange::Mcx {
+            return Ok(());
+        }
+        // gap 0022: no instrument master in this adapter; require a registered spec.
+        let spec = self.instrument_specs.get(&instrument).ok_or_else(|| {
+            BrokerError::InvalidRequest(format!(
+                "zerodha MCX order for {} requires a registered InstrumentSpec lot size",
+                instrument.symbol()
+            ))
+        })?;
+        let units: u32 = form
+            .get("quantity")
+            .and_then(|q| q.parse().ok())
+            .ok_or_else(|| BrokerError::InvalidRequest("zerodha order missing quantity".into()))?;
+        let lot = spec.lot_size;
+        if lot == 0 || !units.is_multiple_of(lot) {
+            return Err(BrokerError::InvalidRequest(format!(
+                "zerodha MCX quantity {units} is not a multiple of lot size {lot}"
+            )));
+        }
+        form.insert("quantity", (units / lot).to_string());
+        Ok(())
+    }
+
     fn build_validated_order_payload(
         validated: &ValidatedOrder,
         validity_ttl_minutes: Option<u32>,
@@ -550,12 +599,15 @@ impl BrokerExecutor for ZerodhaExecutor {
     }
 
     async fn place_validated_order(&self, order: ValidatedOrder) -> Result<OrderAck, BrokerError> {
-        let form = Self::build_validated_order_payload(&order, self.validity_ttl_minutes)?;
+        let mut form = Self::build_validated_order_payload(&order, self.validity_ttl_minutes)?;
+        let variety = mapping::kite_variety(order.variety)?;
+        self.apply_mcx_contracts(order.instrument.clone(), &mut form)?;
         let req = order.into_inner();
+        let path = format!("/orders/{variety}");
         let value = self
             .request_kite_traced(
                 Method::POST,
-                "/orders/regular",
+                &path,
                 KiteBody::Form(form),
                 req.trace_context.as_ref(),
                 Some(req.client_order_id.as_uuid()),
@@ -592,10 +644,11 @@ impl BrokerExecutor for ZerodhaExecutor {
                 "modify_order requires a new price or quantity".into(),
             ));
         }
+        let variety = self.lookup_order_variety(order_id).await?;
         let value = self
             .request_kite(
                 Method::PUT,
-                &format!("/orders/regular/{order_id}"),
+                &format!("/orders/{variety}/{order_id}"),
                 KiteBody::Form(form),
             )
             .await?;
@@ -609,7 +662,8 @@ impl BrokerExecutor for ZerodhaExecutor {
     }
 
     async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {
-        let path = format!("/orders/regular/{order_id}");
+        let variety = self.lookup_order_variety(order_id).await?;
+        let path = format!("/orders/{variety}/{order_id}");
         let _ = self
             .request_kite(Method::DELETE, &path, KiteBody::Empty)
             .await?;
@@ -622,11 +676,11 @@ impl BrokerExecutor for ZerodhaExecutor {
         orders
             .into_iter()
             .map(|o| {
-                let instrument =
-                    InstrumentId::try_new(mapping::exchange(&o.exchange), o.tradingsymbol.clone())
-                        .map_err(|e| {
-                            BrokerError::Transport(format!("invalid zerodha instrument: {e}"))
-                        })?;
+                let instrument = InstrumentId::try_new(
+                    mapping::try_exchange(&o.exchange)?,
+                    o.tradingsymbol.clone(),
+                )
+                .map_err(|e| BrokerError::Transport(format!("invalid zerodha instrument: {e}")))?;
                 let quantity = o
                     .quantity
                     .and_then(|v| wire::quantity_from_json(&v))
@@ -731,11 +785,11 @@ impl BrokerExecutor for ZerodhaExecutor {
         data.net
             .into_iter()
             .map(|p| {
-                let instrument =
-                    InstrumentId::try_new(mapping::exchange(&p.exchange), p.tradingsymbol.clone())
-                        .map_err(|e| {
-                            BrokerError::Transport(format!("invalid zerodha instrument: {e}"))
-                        })?;
+                let instrument = InstrumentId::try_new(
+                    mapping::try_exchange(&p.exchange)?,
+                    p.tradingsymbol.clone(),
+                )
+                .map_err(|e| BrokerError::Transport(format!("invalid zerodha instrument: {e}")))?;
                 let sym = &p.tradingsymbol;
                 let qty = p
                     .quantity
@@ -794,16 +848,30 @@ impl BrokerExecutor for ZerodhaExecutor {
                     .and_then(wire::decimal_from_json)
             })
             .unwrap_or(Decimal::ZERO);
+        // Commodity (MCX) segment margins are part of the account total.
+        let commodity = segments.get("commodity");
         let used_margin = equity
             .utilised
             .values()
+            .chain(commodity.iter().flat_map(|c| c.utilised.values()))
             .filter_map(wire::decimal_from_json)
             .sum::<Decimal>();
-        let collateral = equity
-            .available
-            .get("collateral")
+        let commodity_cash = commodity
+            .and_then(|c| {
+                c.available
+                    .get("cash")
+                    .or_else(|| c.available.get("live_balance"))
+            })
             .and_then(wire::decimal_from_json)
             .unwrap_or(Decimal::ZERO);
+        let available_cash = available_cash + commodity_cash;
+        let collateral_of = |seg: &KiteMarginSegment| {
+            seg.available
+                .get("collateral")
+                .and_then(wire::decimal_from_json)
+                .unwrap_or(Decimal::ZERO)
+        };
+        let collateral = collateral_of(equity) + commodity.map(collateral_of).unwrap_or_default();
         Ok(BrokerMargins {
             available_cash: Money::inr(available_cash),
             used_margin: Money::inr(used_margin),
@@ -866,6 +934,14 @@ impl IcebergOrderExecutor for ZerodhaExecutor {
         parent: OrderRequest,
         display_quantity: Quantity,
     ) -> Result<OrderAck, BrokerError> {
+        // gap 0022: Kite MCX quantities are lots and the iceberg legs have no units->lots
+        // conversion; sending units would oversize the order by the lot multiple. Fail closed.
+        if parent.instrument.exchange() == tantra_core::Exchange::Mcx {
+            return Err(BrokerError::InvalidRequest(format!(
+                "zerodha iceberg orders are not supported on MCX ({})",
+                parent.instrument.symbol()
+            )));
+        }
         let spec = self.spec_for(&parent.instrument);
         let form = Self::build_iceberg_payload_with_spec(
             &parent,
@@ -985,6 +1061,8 @@ struct KiteOrder {
     trigger_price: Option<Value>,
     #[serde(default)]
     order_timestamp: Option<String>,
+    #[serde(default)]
+    variety: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]

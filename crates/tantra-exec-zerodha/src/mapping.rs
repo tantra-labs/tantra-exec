@@ -74,12 +74,16 @@ pub fn outbound_side(side: OrderSide) -> &'static str {
 
 /// Kite Connect exchange tokens → canonical [`Exchange`].
 ///
-/// Only the equities segments Kite serves (`NSE`/`BSE`) and MCX futures are
-/// enumerated; anything else — including derivative segments this adapter
-/// does not yet route — falls back to [`Exchange::Nse`].
+/// `BFO` folds into [`Exchange::Bse`] and `BCD` into [`Exchange::Cds`] (the
+/// canonical enum has no separate BSE-derivative variants). Unknown tokens are
+/// rejected by [`try_exchange`]; they are never rewritten to NSE.
 pub const KITE_EXCHANGE: BrokerEnumMap<Exchange> = BrokerEnumMap::new(&[
     ("NSE", Exchange::Nse),
     ("BSE", Exchange::Bse),
+    ("NFO", Exchange::Nfo),
+    ("CDS", Exchange::Cds),
+    ("BFO", Exchange::Bse),
+    ("BCD", Exchange::Cds),
     ("MCX", Exchange::Mcx),
 ]);
 
@@ -92,12 +96,15 @@ pub const KITE_OUTBOUND_EXCHANGE: BrokerEnumMap<Exchange> = BrokerEnumMap::new(&
     ("CDS", Exchange::Cds),
 ]);
 
-/// Translate a Kite exchange token into the canonical exchange (default NSE).
-pub fn exchange(exchange: &str) -> Exchange {
-    KITE_EXCHANGE.get(exchange).unwrap_or(Exchange::Nse)
+/// Translate a Kite exchange token into the canonical exchange.
+///
+/// Returns `None` for unknown segments; callers must reject or log, never
+/// rewrite to another exchange.
+pub fn exchange(exchange: &str) -> Option<Exchange> {
+    KITE_EXCHANGE.get(exchange)
 }
 
-/// Strict inbound exchange translation (rejects unsupported tokens such as `BFO`).
+/// Strict inbound exchange translation (rejects unknown tokens).
 pub fn try_exchange(exchange: &str) -> Result<Exchange, BrokerError> {
     KITE_EXCHANGE.get(exchange).ok_or_else(|| {
         BrokerError::InvalidRequest(format!("unsupported zerodha exchange: {exchange}"))
@@ -257,4 +264,36 @@ pub const KITE_TICKER_STATUS: BrokerEnumMap<OrderStatus> = BrokerEnumMap::new(&[
 /// status (`None` for statuses the stream dispatches as events).
 pub fn ticker_status_event(status: &str) -> Option<OrderStatus> {
     KITE_TICKER_STATUS.get(status)
+}
+
+/// Kite order `variety` URL token for a canonical [`tantra_core::OrderVariety`].
+///
+/// `SuperBracket` and `ForeverGtt` have no `/orders/{variety}` route on Kite
+/// (GTT is a separate API) and are rejected.
+pub fn kite_variety(variety: tantra_core::OrderVariety) -> Result<&'static str, BrokerError> {
+    use tantra_core::OrderVariety as V;
+    match variety {
+        V::Regular => Ok("regular"),
+        V::Amo => Ok("amo"),
+        V::Cover => Ok("co"),
+        V::Iceberg => Ok("iceberg"),
+        V::Auction => Ok("auction"),
+        V::SuperBracket | V::ForeverGtt => Err(BrokerError::InvalidRequest(format!(
+            "zerodha does not support order variety {variety:?} on /orders"
+        ))),
+    }
+}
+
+/// Inbound Kite `variety` token → URL-safe variety token (validated allowlist).
+pub fn kite_variety_token(token: &str) -> Result<&'static str, BrokerError> {
+    match token {
+        "regular" => Ok("regular"),
+        "amo" => Ok("amo"),
+        "co" => Ok("co"),
+        "iceberg" => Ok("iceberg"),
+        "auction" => Ok("auction"),
+        other => Err(BrokerError::InvalidRequest(format!(
+            "unsupported zerodha order variety: {other}"
+        ))),
+    }
 }

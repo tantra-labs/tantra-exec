@@ -112,16 +112,17 @@ async fn two_concurrent_exits_exactly_one_passes() {
     assert_eq!([a.unwrap(), b.unwrap()].iter().filter(|ok| **ok).count(), 1);
 }
 
-/// An order names no product: a long in one product and a short in another cannot be told
-/// apart, so nothing is closed.
+/// The exit check is scoped to the order's product (gap 0022): a short held in another
+/// product neither blocks nor inflates the closable quantity.
 #[tokio::test]
-async fn an_instrument_held_in_two_products_is_not_closed() {
+async fn an_instrument_held_in_two_products_is_closed_per_product() {
     let mut intraday = position(PositionSide::Short, 4);
     intraday.product = Product::Intraday;
     let (gate, _) = halted(vec![position(PositionSide::Long, 10), intraday]);
     assert!(is_refusal(
-        gate.place_order(req(1, OrderSide::Sell, 6)).await
+        gate.place_order(req(1, OrderSide::Sell, 11)).await
     ));
+    assert!(gate.place_order(req(2, OrderSide::Sell, 6)).await.is_ok());
 }
 
 #[tokio::test]

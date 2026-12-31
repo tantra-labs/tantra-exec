@@ -51,13 +51,18 @@ fn order_side_maps_buy_and_sell() {
 }
 
 #[test]
-fn exchange_maps_bse_mcx_nse() {
-    assert_eq!(mapping::exchange("BSE"), Exchange::Bse);
-    assert_eq!(mapping::exchange("MCX"), Exchange::Mcx);
-    assert_eq!(mapping::exchange("NSE"), Exchange::Nse);
-    // Derivative/other segments default to NSE in the current adapter scope.
-    assert_eq!(mapping::exchange("NFO"), Exchange::Nse);
-    assert_eq!(mapping::exchange(""), Exchange::Nse);
+fn exchange_maps_all_kite_segments_and_rejects_unknown() {
+    assert_eq!(mapping::exchange("BSE"), Some(Exchange::Bse));
+    assert_eq!(mapping::exchange("MCX"), Some(Exchange::Mcx));
+    assert_eq!(mapping::exchange("NSE"), Some(Exchange::Nse));
+    assert_eq!(mapping::exchange("NFO"), Some(Exchange::Nfo));
+    assert_eq!(mapping::exchange("CDS"), Some(Exchange::Cds));
+    assert_eq!(mapping::exchange("BFO"), Some(Exchange::Bse));
+    assert_eq!(mapping::exchange("BCD"), Some(Exchange::Cds));
+    // Unknown segments are never rewritten to NSE.
+    assert_eq!(mapping::exchange(""), None);
+    assert_eq!(mapping::exchange("NSE_INDEX"), None);
+    assert!(mapping::try_exchange("XYZ").is_err());
 }
 
 #[test]

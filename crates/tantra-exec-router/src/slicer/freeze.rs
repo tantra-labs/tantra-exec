@@ -427,14 +427,18 @@ impl FreezeLimitCatalog {
 
 /// Canonical SEBI-relevant index freeze constants (plan §3.4); master-data
 /// loaders should load these into `RiskLimits::freeze_limits`.
+///
+/// These are F&O limits, keyed [`Exchange::Nfo`]. The numbers are
+/// illustrative defaults: authoritative freeze quantities and lot sizes come
+/// from the exchange/broker master (gap 0022).
 pub fn builtin_index_freezes() -> Vec<FreezeLimitRecord> {
     let mut records = Vec::new();
     for (exchange, symbol, freeze, lot) in [
-        (Exchange::Nse, "NIFTY", 1800u64, Some(50u64)),
-        (Exchange::Nse, "BANKNIFTY", 900, Some(30)),
-        (Exchange::Nse, "FINNIFTY", 1800, Some(25)),
-        (Exchange::Nse, "MIDCPNIFTY", 1800, Some(75)),
-        (Exchange::Nse, "NIFTYNXT50", 1800, Some(25)),
+        (Exchange::Nfo, "NIFTY", 1800u64, Some(50u64)),
+        (Exchange::Nfo, "BANKNIFTY", 900, Some(30)),
+        (Exchange::Nfo, "FINNIFTY", 1800, Some(25)),
+        (Exchange::Nfo, "MIDCPNIFTY", 1800, Some(75)),
+        (Exchange::Nfo, "NIFTYNXT50", 1800, Some(25)),
     ] {
         records.push(
             FreezeLimitRecord::from_parts(exchange, symbol, None, freeze, lot)
@@ -448,7 +452,9 @@ fn parse_exchange(text: &str) -> Result<Exchange, BrokerError> {
     // NSE master dumps leave SEGMENT empty for equity rows — default NSE.
     match text.trim().to_uppercase().as_str() {
         "" => Ok(Exchange::Nse),
-        "NSE" | "NFO" | "NFO-FUT" | "FNO" | "CDS" => Ok(Exchange::Nse),
+        "NSE" => Ok(Exchange::Nse),
+        "NFO" | "NFO-FUT" | "FNO" => Ok(Exchange::Nfo),
+        "CDS" => Ok(Exchange::Cds),
         "BSE" | "BFO" => Ok(Exchange::Bse),
         "MCX" => Ok(Exchange::Mcx),
         other => Err(BrokerError::InvalidRequest(format!(

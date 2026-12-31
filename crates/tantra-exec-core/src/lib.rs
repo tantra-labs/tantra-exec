@@ -25,6 +25,7 @@ pub mod decimal;
 pub mod error;
 pub mod executor;
 pub mod fees;
+pub mod fill_price;
 pub mod margin;
 pub mod order_norm;
 pub mod ratelimit;
@@ -55,6 +56,7 @@ pub use fees::{
     FillFeeInput, WireFeeFields, infer_instrument_kind, map_fee_product, prorate_breakdown,
     prorate_money, resolve_fill_fees,
 };
+pub use fill_price::incremental_fill_price;
 pub use margin::BasketMarginEstimate;
 pub use order_norm::{
     ALGO_ID_MAX_LEN, InstrumentSpec, TickRounding, ValidatedOrder, normalize_order, round_to_tick,

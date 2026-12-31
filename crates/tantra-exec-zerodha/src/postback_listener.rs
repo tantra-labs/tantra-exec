@@ -33,7 +33,7 @@ struct PostbackState {
     fee_estimator: Option<Arc<dyn FeeSchedulePort>>,
     events: ExecutionEventSink,
     /// cumulative filled quantity per broker order id (for UPDATE deltas)
-    fills: Mutex<HashMap<String, u64>>,
+    fills: Mutex<HashMap<String, crate::postback::FillProgress>>,
 }
 
 /// Zerodha postback listener: spawns a bounded HTTP/1.1 webhook listener and

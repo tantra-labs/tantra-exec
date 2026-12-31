@@ -614,6 +614,8 @@ struct UpstoxOrderWire {
     #[serde(default)]
     trigger_price: Option<Value>,
     #[serde(default)]
+    validity: Option<String>,
+    #[serde(default)]
     tag: Option<String>,
     #[serde(default)]
     exchange_timestamp: Option<String>,
@@ -742,7 +744,12 @@ impl BrokerExecutor for UpstoxExecutor {
                     "upstox order {order_id} has no product; refusing to modify it"
                 ))
             })?,
-            validity: "DAY".to_string(),
+            // The modify keeps the order's own validity; refuse rather than guess DAY.
+            validity: current.validity.clone().ok_or_else(|| {
+                BrokerError::InvalidRequest(format!(
+                    "upstox order {order_id} has no validity; refusing to modify it"
+                ))
+            })?,
             price: Some(match new_price {
                 Some(p) => format_fixed_exact(p.value(), 2)?,
                 None => current
@@ -764,7 +771,14 @@ impl BrokerExecutor for UpstoxExecutor {
                 OrderSide::Buy => "BUY".to_string(),
             },
             disclosed_quantity: 0,
-            trigger_price: None,
+            // Carry the existing order's trigger (a zero wire trigger means none).
+            trigger_price: current
+                .trigger_price
+                .as_ref()
+                .and_then(wire::decimal_from_json)
+                .filter(|d| !d.is_zero())
+                .map(|d| format_fixed_exact(d, 2))
+                .transpose()?,
             is_amo: false,
             order_id: Some(order_id.to_string()),
         };

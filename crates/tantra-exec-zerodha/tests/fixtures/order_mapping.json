@@ -22,9 +22,13 @@
     "inbound": {
       "NSE": "NSE",
       "BSE": "BSE",
+      "NFO": "NFO",
+      "CDS": "CDS",
+      "BFO": "BSE",
+      "BCD": "CDS",
       "MCX": "MCX"
     },
-    "unsupported": ["BFO", "NSE_INDEX"]
+    "unsupported": ["NSE_INDEX"]
   },
   "order_type": {
     "outbound": {

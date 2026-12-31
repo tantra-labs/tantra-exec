@@ -36,7 +36,7 @@ fn greedy_chunks_match_ceil_formula_and_freeze_cap() {
     // 2500 NIFTY equivalents against freeze 1800 → 1800 + 700.
     let mut parent = parent_request(2500);
     parent.instrument =
-        tantra_core::InstrumentId::try_new(parent.instrument.exchange(), "NIFTY").unwrap();
+        tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nfo, "NIFTY").unwrap();
     let plan = slicer.plan(&parent).unwrap();
     assert_eq!(plan.legs.len(), 2);
     assert_eq!(
@@ -52,7 +52,7 @@ fn greedy_chunks_match_ceil_formula_and_freeze_cap() {
     // BANKNIFTY familiar case: 5000 @ 900 → 900*5 + 500.
     let mut parent = parent_request(5000);
     parent.instrument =
-        tantra_core::InstrumentId::try_new(parent.instrument.exchange(), "BANKNIFTY").unwrap();
+        tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nfo, "BANKNIFTY").unwrap();
     let plan = slicer.plan(&parent).unwrap();
     assert_eq!(plan.legs.len(), 6);
     assert!(
@@ -89,7 +89,7 @@ async fn orchestrator_places_children_with_synchronized_ids() {
     let slicer = FreezeLimitSlicer::new(catalog.clone());
     let mut parent = parent_request(2500);
     parent.instrument =
-        tantra_core::InstrumentId::try_new(parent.instrument.exchange(), "NIFTY").unwrap();
+        tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nfo, "NIFTY").unwrap();
     let plan = slicer.plan(&parent).unwrap();
 
     let broker = ScriptedBroker::new(vec!["L1".into(), "L2".into()]);
@@ -131,7 +131,7 @@ async fn orchestrator_aborts_on_first_failed_leg() {
     let slicer = FreezeLimitSlicer::new(Arc::new(indexed_catalog()));
     let mut parent = parent_request(3000);
     parent.instrument =
-        tantra_core::InstrumentId::try_new(parent.instrument.exchange(), "NIFTY").unwrap();
+        tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nfo, "NIFTY").unwrap();
     let plan = slicer.plan(&parent).unwrap();
     assert_eq!(plan.legs.len(), 2);
 
@@ -155,7 +155,7 @@ async fn sell_side_children_inherit_side_and_symbol_exactly() {
     let mut parent = parent_request(400);
     parent.side = OrderSide::Sell;
     parent.instrument =
-        tantra_core::InstrumentId::try_new(parent.instrument.exchange(), "NIFTY").unwrap();
+        tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nfo, "NIFTY").unwrap();
     let plan = slicer.plan(&parent).unwrap();
     assert_eq!(plan.legs.len(), 1);
     let broker = ScriptedBroker::new(vec!["CHILD".into()]);

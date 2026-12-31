@@ -161,7 +161,7 @@ fn ticker_instrument(update: &KiteTickerOrderUpdate) -> Option<InstrumentId> {
             .unwrap_or_default()
             .to_uppercase()
             .as_str(),
-    );
+    )?;
     InstrumentId::try_new(exchange, update.tradingsymbol.clone().unwrap_or_default()).ok()
 }
 
@@ -210,6 +210,8 @@ pub struct KiteTickerOrderStream {
     frame_rx: mpsc::Receiver<String>,
     pending: VecDeque<BrokerExecutionEvent>,
     fills: HashMap<String, u64>,
+    /// Last cumulative broker `average_price` per order (for incremental VWAP).
+    fill_avgs: HashMap<String, Price>,
     correlation: Option<(Arc<dyn OrderCorrelationStore>, String)>,
     fee_estimator: Option<Arc<dyn FeeSchedulePort>>,
     reconnected: Arc<AtomicBool>,
@@ -222,6 +224,7 @@ impl KiteTickerOrderStream {
             frame_rx,
             pending: VecDeque::new(),
             fills: HashMap::new(),
+            fill_avgs: HashMap::new(),
             correlation: None,
             fee_estimator: None,
             reconnected: Arc::new(AtomicBool::new(false)),
@@ -276,6 +279,7 @@ impl KiteTickerOrderStream {
 
     fn forget_order(&mut self, order_id: &str) {
         self.fills.remove(order_id);
+        self.fill_avgs.remove(order_id);
         if let Some((store, account)) = &self.correlation {
             let key = CorrelationKey::new(account.clone(), order_id.to_string());
             if let Err(err) = store.remove(&key) {
@@ -328,10 +332,16 @@ impl KiteTickerOrderStream {
                     .fills
                     .insert(update.order_id.clone(), filled)
                     .unwrap_or(0);
+                let cum_price = ticker_price_of(&update);
+                let prev_avg = match cum_price {
+                    Some(p) => self.fill_avgs.insert(update.order_id.clone(), p),
+                    None => self.fill_avgs.get(&update.order_id).copied(),
+                };
                 if status_upper == "COMPLETE" {
                     // Terminal: drop the delta tracker; a replayed COMPLETE
                     // re-emits the same fill id, deduped downstream.
                     self.fills.remove(&update.order_id);
+                    self.fill_avgs.remove(&update.order_id);
                 }
                 if filled <= prev {
                     return None;
@@ -356,8 +366,14 @@ impl KiteTickerOrderStream {
                 if status_upper == "COMPLETE" {
                     self.forget_order(&update.order_id);
                 }
-                let Some(price) = ticker_price_of(&update) else {
+                let Some(cum_price) = cum_price else {
                     tracing::warn!(order_id = %update.order_id, "ticker fill has no average or limit price; dropping malformed update");
+                    return None;
+                };
+                let Some(price) =
+                    tantra_exec_core::incremental_fill_price(prev, prev_avg, filled, cum_price)
+                else {
+                    tracing::warn!(order_id = %update.order_id, "ticker fill has inconsistent cumulative average; dropping update");
                     return None;
                 };
                 let instrument = ticker_instrument(&update)?;
