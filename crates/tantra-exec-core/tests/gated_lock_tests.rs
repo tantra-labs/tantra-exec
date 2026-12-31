@@ -79,7 +79,7 @@ impl BrokerExecutor for BlockingBroker {
             Utc::now(),
         ))
     }
-    async fn cancel_order(&self, _order_id: &str) -> Result<(), BrokerError> {
+    async fn cancel_order(&self, _req: &tantra_core::CancelRequest) -> Result<(), BrokerError> {
         Ok(())
     }
     async fn get_order_status(&self, _order_id: &str) -> Result<OrderStatus, BrokerError> {

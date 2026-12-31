@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use tantra_core::{
-    InstrumentId, Money, OrderAck, OrderRequest, OrderSide, OrderStatus, OrderType, Price,
-    Quantity, TimeInForce,
+    CancelRequest, InstrumentId, ModifyRequest, Money, OrderAck, OrderRequest, OrderSide,
+    OrderStatus, OrderType, OrderVariety, Quantity, TimeInForce,
 };
 use tantra_exec_auth::{StaticTokenProvider, TokenProvider};
 use tantra_exec_core::ProductCodes;
@@ -42,6 +42,7 @@ use tantra_exec_core::wire;
 use tantra_exec_core::{
     BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition, DecodedOrderTag,
     InstrumentSpec, OrderSnapshot, PositionSide, Product, RateLimitedBroker, ValidatedOrder,
+    resolve_venue_order_id,
 };
 
 /// Upstox execution adapter.
@@ -711,17 +712,46 @@ impl BrokerExecutor for UpstoxExecutor {
 
     /// Upstox modify semantics require the full order definition; the current
     /// order detail is read first, then patched with the new legs.
-    async fn modify_order(
-        &self,
-        order_id: &str,
-        new_price: Option<Price>,
-        new_quantity: Option<Quantity>,
-    ) -> Result<OrderAck, BrokerError> {
-        if new_price.is_none() && new_quantity.is_none() {
+    async fn modify_order(&self, req: &ModifyRequest) -> Result<OrderAck, BrokerError> {
+        req.validate()
+            .map_err(|e| BrokerError::InvalidRequest(e.to_string()))?;
+        if req.leg.is_some() {
             return Err(BrokerError::InvalidRequest(
-                "modify_order requires a new price or quantity".into(),
+                "upstox modify does not support the `leg` field".into(),
             ));
         }
+        if let Some(v) = req.variety
+            && !matches!(v, OrderVariety::Regular | OrderVariety::Amo)
+        {
+            return Err(BrokerError::InvalidRequest(format!(
+                "upstox modify does not support order variety {v:?}"
+            )));
+        }
+        let new_validity = match req.new_tif {
+            None => None,
+            Some(TimeInForce::Day) => Some("DAY".to_string()),
+            Some(TimeInForce::Ioc) => Some("IOC".to_string()),
+            Some(other) => {
+                return Err(BrokerError::InvalidRequest(format!(
+                    "upstox modify does not support new_tif {other:?}"
+                )));
+            }
+        };
+        let (new_type_token, type_price, type_trigger) = match req.new_order_type {
+            None => (None, None, None),
+            Some(OrderType::Market) => (Some("MARKET"), None, None),
+            Some(OrderType::Limit(p)) => (Some("LIMIT"), Some(p), None),
+            Some(OrderType::StopLoss(t)) => (Some("SL-M"), None, Some(t)),
+            Some(OrderType::StopLimit { trigger, limit }) => {
+                (Some("SL"), Some(limit), Some(trigger))
+            }
+        };
+        let new_price = req.new_price.or(type_price);
+        let new_trigger = req.new_trigger_price.or(type_trigger);
+        let new_quantity = req.new_qty;
+        let order_id =
+            resolve_venue_order_id(self, req.order_id.as_ref(), req.client_order_id).await?;
+        let order_id = order_id.as_str();
         let current: UpstoxOrderWire = {
             let value = self
                 .get_upstox(&format!("/order/details/{order_id}"))
@@ -745,11 +775,14 @@ impl BrokerExecutor for UpstoxExecutor {
                 ))
             })?,
             // The modify keeps the order's own validity; refuse rather than guess DAY.
-            validity: current.validity.clone().ok_or_else(|| {
-                BrokerError::InvalidRequest(format!(
-                    "upstox order {order_id} has no validity; refusing to modify it"
-                ))
-            })?,
+            validity: match new_validity {
+                Some(v) => v,
+                None => current.validity.clone().ok_or_else(|| {
+                    BrokerError::InvalidRequest(format!(
+                        "upstox order {order_id} has no validity; refusing to modify it"
+                    ))
+                })?,
+            },
             price: Some(match new_price {
                 Some(p) => format_fixed_exact(p.value(), 2)?,
                 None => current
@@ -762,23 +795,32 @@ impl BrokerExecutor for UpstoxExecutor {
             }),
             tag: None,
             instrument_token: current.instrument_token.clone().unwrap_or_default(),
-            order_type: current
-                .order_type
-                .clone()
-                .unwrap_or_else(|| "MARKET".to_string()),
+            order_type: match new_type_token {
+                Some(t) => t.to_string(),
+                None => current
+                    .order_type
+                    .clone()
+                    .unwrap_or_else(|| "MARKET".to_string()),
+            },
             transaction_type: match side_of(&current) {
                 OrderSide::Sell => "SELL".to_string(),
                 OrderSide::Buy => "BUY".to_string(),
             },
-            disclosed_quantity: 0,
+            disclosed_quantity: match req.new_disclosed_qty {
+                Some(d) => quantity_to_u32_exact(d.value())?,
+                None => 0,
+            },
             // Carry the existing order's trigger (a zero wire trigger means none).
-            trigger_price: current
-                .trigger_price
-                .as_ref()
-                .and_then(wire::decimal_from_json)
-                .filter(|d| !d.is_zero())
-                .map(|d| format_fixed_exact(d, 2))
-                .transpose()?,
+            trigger_price: match new_trigger {
+                Some(t) => Some(format_fixed_exact(t.value(), 2)?),
+                None => current
+                    .trigger_price
+                    .as_ref()
+                    .and_then(wire::decimal_from_json)
+                    .filter(|d| !d.is_zero())
+                    .map(|d| format_fixed_exact(d, 2))
+                    .transpose()?,
+            },
             is_amo: false,
             order_id: Some(order_id.to_string()),
         };
@@ -795,13 +837,24 @@ impl BrokerExecutor for UpstoxExecutor {
         let data: OrderIdData = Self::upstox_data(body)?;
         Ok(OrderAck::new(
             data.order_id,
-            uuid::Uuid::nil(),
+            req.client_order_id
+                .map(|c| c.as_uuid())
+                .unwrap_or_else(uuid::Uuid::nil),
             OrderStatus::New,
             Utc::now(),
         ))
     }
 
-    async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {
+    async fn cancel_order(&self, req: &CancelRequest) -> Result<(), BrokerError> {
+        req.validate()
+            .map_err(|e| BrokerError::InvalidRequest(e.to_string()))?;
+        if req.leg.is_some() {
+            return Err(BrokerError::InvalidRequest(
+                "upstox cancel does not support the `leg` field".into(),
+            ));
+        }
+        let order_id =
+            resolve_venue_order_id(self, req.order_id.as_ref(), req.client_order_id).await?;
         let path = format!("/order/cancel?order_id={order_id}");
         let _ = self.request_upstox(Method::DELETE, &path, None).await?;
         Ok(())

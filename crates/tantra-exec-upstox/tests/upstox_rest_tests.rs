@@ -256,11 +256,13 @@ async fn modify_reads_details_then_patches() {
     let executor = UpstoxExecutor::with_base_url("k", "t", &base);
 
     let ack = executor
-        .modify_order(
+        .modify_order(&tantra_exec_core::modify_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            tantra_core::AlgoId::new("algo"),
             "240212000000081",
             Some(Price::from_rupees("1580.25").unwrap()),
             None,
-        )
+        ))
         .await
         .expect("modify ack");
     assert_eq!(ack.order_id, "240212000000081");
@@ -287,7 +289,10 @@ async fn cancel_hits_query_route() {
     let base = spawn_mock(app).await;
     let executor = UpstoxExecutor::with_base_url("k", "t", base);
     executor
-        .cancel_order("240212000000081")
+        .cancel_order(&tantra_exec_core::cancel_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            "240212000000081",
+        ))
         .await
         .expect("cancel ok");
 }
@@ -621,11 +626,13 @@ async fn modify_with_product(product: Option<&'static str>) -> (Result<(), Broke
     let base = spawn_mock(app).await;
     let executor = UpstoxExecutor::with_base_url("k", "t", &base);
     let result = executor
-        .modify_order(
+        .modify_order(&tantra_exec_core::modify_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            tantra_core::AlgoId::new("algo"),
             "240212000000081",
             Some(Price::from_rupees("1580.25").unwrap()),
             None,
-        )
+        ))
         .await
         .map(|_| ());
     (result, logged)

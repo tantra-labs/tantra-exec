@@ -49,7 +49,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
-use tantra_core::{OrderAck, OrderRequest, Price, Quantity};
+use tantra_core::{CancelRequest, ModifyRequest, OrderAck, OrderRequest, Price};
 use tantra_exec_core::{
     BrokerError, BrokerExecutionEvent, BrokerExecutor, CorrelationKey, DecodedOrderTag,
     OrderCorrelationStore, Product,
@@ -666,34 +666,35 @@ impl ResilientRouter {
     /// the account's numerator (SEBI order actions).
     pub async fn route_modify(
         &self,
-        order_id: &str,
-        new_price: Option<Price>,
-        new_quantity: Option<Quantity>,
+        req: &ModifyRequest,
         now: DateTime<Utc>,
     ) -> Result<OrderAck, BrokerError> {
-        let registration = self.owner(order_id)?;
+        let order_id = req.order_id.as_ref().ok_or_else(|| {
+            BrokerError::InvalidRequest("route_modify requires a venue order_id".into())
+        })?;
+        let registration = self.owner(&order_id.0)?;
         registration.ledger.lock().unwrap().modifications += 1;
         let started = Instant::now();
-        let result = registration
-            .executor
-            .modify_order(order_id, new_price, new_quantity)
-            .await;
+        let result = registration.executor.modify_order(req).await;
         self.record_request_outcome(&registration, started.elapsed(), &result, now);
         result
     }
 
-    /// Route a cancellation to the account that owns `order_id`.
+    /// Route a cancellation to the account that owns the order.
     ///
     /// Cancellations count toward the OTR numerator on the owning account.
     pub async fn route_cancel(
         &self,
-        order_id: &str,
+        req: &CancelRequest,
         now: DateTime<Utc>,
     ) -> Result<(), BrokerError> {
-        let registration = self.owner(order_id)?;
+        let order_id = req.order_id.as_ref().ok_or_else(|| {
+            BrokerError::InvalidRequest("route_cancel requires a venue order_id".into())
+        })?;
+        let registration = self.owner(&order_id.0)?;
         registration.ledger.lock().unwrap().cancellations += 1;
         let started = Instant::now();
-        let result = registration.executor.cancel_order(order_id).await;
+        let result = registration.executor.cancel_order(req).await;
         self.record_request_outcome(&registration, started.elapsed(), &result, now);
         result
     }

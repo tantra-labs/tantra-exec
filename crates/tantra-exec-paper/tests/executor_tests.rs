@@ -98,13 +98,22 @@ async fn cancel_path_and_terminal_errors() {
     );
 
     // Cancel → Cancelled; a second cancel is a terminal-state error.
-    exec.cancel_order(&ack.order_id).await.unwrap();
+    exec.cancel_order(&tantra_exec_core::cancel_by_order_id(
+        tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+        &ack.order_id,
+    ))
+    .await
+    .unwrap();
     assert_eq!(
         exec.get_order_status(&ack.order_id).await.unwrap(),
         OrderStatus::Cancelled
     );
     assert!(matches!(
-        exec.cancel_order(&ack.order_id).await,
+        exec.cancel_order(&tantra_exec_core::cancel_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            &ack.order_id
+        ))
+        .await,
         Err(BrokerError::Rejected(_))
     ));
 
@@ -114,7 +123,11 @@ async fn cancel_path_and_terminal_errors() {
         Err(BrokerError::OrderNotFound(_))
     ));
     assert!(matches!(
-        exec.cancel_order("PAPER-9999").await,
+        exec.cancel_order(&tantra_exec_core::cancel_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            "PAPER-9999"
+        ))
+        .await,
         Err(BrokerError::OrderNotFound(_))
     ));
 }
@@ -131,7 +144,13 @@ async fn modify_order_updates_and_acknowledges() {
     let ack = exec.place_order(req.clone()).await.unwrap();
 
     let amended = exec
-        .modify_order(&ack.order_id, Some(Price::try_new(dec!(95)).unwrap()), None)
+        .modify_order(&tantra_exec_core::modify_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            tantra_core::AlgoId::new("algo"),
+            &ack.order_id,
+            Some(Price::try_new(dec!(95)).unwrap()),
+            None,
+        ))
         .await
         .unwrap();
     assert_eq!(amended.order_id, ack.order_id);

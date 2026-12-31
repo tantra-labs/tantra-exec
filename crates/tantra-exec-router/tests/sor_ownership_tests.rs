@@ -61,7 +61,7 @@ async fn terminal_event_evicts_ownership() {
     assert_eq!(router.tracked_orders(), 0);
     assert!(!router.owns_order(&routed.ack.order_id));
     let err = router
-        .route_cancel(&routed.ack.order_id, Utc::now())
+        .route_cancel(&common::cancel_req(&routed.ack.order_id), Utc::now())
         .await
         .unwrap_err();
     assert!(matches!(err, BrokerError::OrderNotFound(_)));
@@ -90,10 +90,15 @@ async fn rehydrate_restores_open_orders_after_restart() {
     assert_eq!((report.owned, report.released), (1, 1));
     assert!(report.failed.is_empty());
     assert_eq!(router.tracked_orders(), 1);
-    router.route_cancel("OPEN-1", Utc::now()).await.unwrap();
+    router
+        .route_cancel(&common::cancel_req("OPEN-1"), Utc::now())
+        .await
+        .unwrap();
     assert_eq!(broker.cancelled(), vec!["OPEN-1".to_string()]);
     assert!(matches!(
-        router.route_cancel("DONE-1", Utc::now()).await,
+        router
+            .route_cancel(&common::cancel_req("DONE-1"), Utc::now())
+            .await,
         Err(BrokerError::OrderNotFound(_))
     ));
     assert_eq!(
@@ -119,7 +124,10 @@ async fn rehydrate_collects_per_account_failures() {
     assert_eq!(report.owned, 1);
     assert_eq!(report.failed.len(), 1);
     assert_eq!(report.failed[0].0, "bad");
-    router.route_cancel("OPEN-9", Utc::now()).await.unwrap();
+    router
+        .route_cancel(&common::cancel_req("OPEN-9"), Utc::now())
+        .await
+        .unwrap();
     assert_eq!(good.cancelled(), vec!["OPEN-9".to_string()]);
 }
 

@@ -13,11 +13,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use tantra_core::{
-    Bar, Money, OrderAck, OrderRequest, OrderStatus, OrderType, Price, Quantity, Tick,
+    Bar, CancelRequest, ModifyRequest, Money, OrderAck, OrderRequest, OrderStatus, OrderType,
+    Price, Quantity, Tick,
 };
 use tantra_exec_core::{
     BasketMarginEstimate, BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition,
-    OrderSnapshot, OrderTag, PositionSide, Product,
+    OrderSnapshot, OrderTag, PositionSide, Product, resolve_venue_order_id,
 };
 
 use crate::lifecycle::OrderState;
@@ -192,21 +193,43 @@ impl BrokerExecutor for PaperExchangeExecutor {
         })
     }
 
-    async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {
-        self.cancel_order_sync(order_id, Utc::now())
+    async fn cancel_order(&self, req: &CancelRequest) -> Result<(), BrokerError> {
+        req.validate()
+            .map_err(|e| BrokerError::InvalidRequest(e.to_string()))?;
+        let order_id =
+            resolve_venue_order_id(self, req.order_id.as_ref(), req.client_order_id).await?;
+        self.cancel_order_sync(&order_id, Utc::now())
             .map_err(Self::map_error)
     }
 
-    async fn modify_order(
-        &self,
-        order_id: &str,
-        new_price: Option<Price>,
-        new_quantity: Option<Quantity>,
-    ) -> Result<OrderAck, BrokerError> {
+    async fn modify_order(&self, req: &ModifyRequest) -> Result<OrderAck, BrokerError> {
+        req.validate()
+            .map_err(|e| BrokerError::InvalidRequest(e.to_string()))?;
+        for (field, set) in [
+            ("new_order_type", req.new_order_type.is_some()),
+            ("new_disclosed_qty", req.new_disclosed_qty.is_some()),
+            ("new_tif", req.new_tif.is_some()),
+            ("leg", req.leg.is_some()),
+        ] {
+            if set {
+                return Err(BrokerError::InvalidRequest(format!(
+                    "paper modify does not support {field}"
+                )));
+            }
+        }
+        let order_id =
+            resolve_venue_order_id(self, req.order_id.as_ref(), req.client_order_id).await?;
+        let order_id = order_id.as_str();
         let now = Utc::now();
-        let mut exchange = self.exchange.lock().unwrap();
+        let mut exchange = self.exchange.lock().map_err(poisoned)?;
         exchange
-            .amend_order(order_id, new_price, new_quantity, now)
+            .amend_order_full(
+                order_id,
+                req.new_price,
+                req.new_trigger_price,
+                req.new_qty,
+                now,
+            )
             .map_err(|e| Self::map_error(e.to_string()))?;
         let client_order_id = exchange
             .order(order_id)

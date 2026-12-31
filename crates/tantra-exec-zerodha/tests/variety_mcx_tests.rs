@@ -121,11 +121,28 @@ async fn modify_and_cancel_use_the_books_variety() {
         .with_state(logged.clone());
     let base = spawn_mock(app).await;
     let ex = ZerodhaExecutor::with_base_url("k", "t", &base);
-    ex.modify_order("A1", Some(Price::from_rupees("99.5").unwrap()), None)
+    ex.modify_order(&tantra_exec_core::modify_by_order_id(
+        tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+        tantra_core::AlgoId::new("algo"),
+        "A1",
+        Some(Price::from_rupees("99.5").unwrap()),
+        None,
+    ))
+    .await
+    .expect("modify");
+    ex.cancel_order(&tantra_exec_core::cancel_by_order_id(
+        tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+        "C1",
+    ))
+    .await
+    .expect("cancel");
+    let err = ex
+        .cancel_order(&tantra_exec_core::cancel_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            "ZZ",
+        ))
         .await
-        .expect("modify");
-    ex.cancel_order("C1").await.expect("cancel");
-    let err = ex.cancel_order("ZZ").await.unwrap_err();
+        .unwrap_err();
     assert!(matches!(err, BrokerError::OrderNotFound(_)), "{err:?}");
     let log = logged.lock().unwrap();
     assert_eq!(log[0].0, "PUT amo");

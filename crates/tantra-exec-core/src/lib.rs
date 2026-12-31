@@ -50,6 +50,7 @@ pub use decimal::{format_fixed_exact, quantity_to_u32_exact};
 pub use error::BrokerError;
 pub use executor::{
     BrokerExecutor, IcebergOrderExecutor, MockBrokerExecutor, RiskGatedExecutor,
+    cancel_by_order_id, cancel_request_from_book, modify_by_order_id, resolve_venue_order_id,
     validate_native_legs,
 };
 pub use fees::{
@@ -80,8 +81,8 @@ pub use tag::{
     UPSTOX_TAG_MAX_LEN,
 };
 pub use types::{
-    BrokerHealth, BrokerMargins, BrokerPosition, BrokerTrade, OrderSnapshot, PositionSide,
-    ProductCodes,
+    BrokerHealth, BrokerHolding, BrokerMargins, BrokerPosition, BrokerTrade, OrderSnapshot,
+    PositionSide, ProductCodes, SessionHealth,
 };
 pub use wiring::{BrokerEnumMap, OrderTypeKind};
 

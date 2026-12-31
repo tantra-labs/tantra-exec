@@ -177,14 +177,14 @@ impl BrokerExecutor for MockBroker {
 
     async fn modify_order(
         &self,
-        order_id: &str,
-        _new_price: Option<Price>,
-        _new_quantity: Option<Quantity>,
+        req: &tantra_core::ModifyRequest,
     ) -> Result<OrderAck, BrokerError> {
-        self.modifications
-            .lock()
-            .unwrap()
-            .push(order_id.to_string());
+        self.modifications.lock().unwrap().push(
+            req.order_id
+                .as_ref()
+                .map(|i| i.0.clone())
+                .unwrap_or_default(),
+        );
         let mut seq = self.seq.lock().unwrap();
         *seq += 1;
         Ok(OrderAck {
@@ -199,11 +199,13 @@ impl BrokerExecutor for MockBroker {
         })
     }
 
-    async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {
-        self.cancellations
-            .lock()
-            .unwrap()
-            .push(order_id.to_string());
+    async fn cancel_order(&self, req: &tantra_core::CancelRequest) -> Result<(), BrokerError> {
+        self.cancellations.lock().unwrap().push(
+            req.order_id
+                .as_ref()
+                .map(|i| i.0.clone())
+                .unwrap_or_default(),
+        );
         Ok(())
     }
 
@@ -236,5 +238,24 @@ pub fn delivery_request(qty: u64) -> OrderRequest {
 pub fn intraday_request(qty: u64) -> OrderRequest {
     let mut req = delivery_request(qty);
     req.algo_id = "algo-m4-intraday".into();
+    req
+}
+
+/// Cancel request for `order_id` on a fixed instrument.
+pub fn cancel_req(order_id: &str) -> tantra_core::CancelRequest {
+    tantra_exec_core::cancel_by_order_id(
+        tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+        order_id,
+    )
+}
+
+/// Modify request re-pricing `order_id` on a fixed instrument.
+pub fn modify_req(order_id: &str, price: Option<Price>) -> tantra_core::ModifyRequest {
+    let mut req = tantra_core::ModifyRequest::new(
+        tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+        tantra_core::AlgoId::new("algo"),
+    );
+    req.order_id = Some(tantra_core::VenueOrderId::new(order_id));
+    req.new_price = price;
     req
 }

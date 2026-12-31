@@ -777,7 +777,10 @@ async fn await_leg_with_state(
                         () = clock.sleep(window) => {
                             if !cancel_requested {
                                 executor
-                                    .cancel_order(&order_id)
+                                    .cancel_order(&tantra_exec_core::cancel_by_order_id(
+                                        parent.instrument.clone(),
+                                        order_id.clone(),
+                                    ))
                                     .await
                                     .map_err(|e| BrokerError::Rejected(format!("chase cancel: {e}")))?;
                                 cancel_requested = true;

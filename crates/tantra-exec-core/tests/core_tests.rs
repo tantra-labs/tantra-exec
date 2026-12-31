@@ -140,7 +140,7 @@ async fn mock_broker_reject_mode_and_placed_recording() {
     let err = rejecting.place_order(req).await.unwrap_err();
     assert!(matches!(err, BrokerError::Rejected(_)));
     assert_eq!(rejecting.placed_orders().await.len(), 1);
-    assert!(rejecting.cancel_order("MOCK-1").await.is_err());
+    assert!(rejecting.cancel_order(&cancel_req("MOCK-1")).await.is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -620,7 +620,10 @@ impl BrokerExecutor for RecordingBroker {
             chrono::Utc::now(),
         ))
     }
-    async fn cancel_order(&self, _order_id: &str) -> Result<(), BrokerErrorAlias> {
+    async fn cancel_order(
+        &self,
+        _req: &tantra_core::CancelRequest,
+    ) -> Result<(), BrokerErrorAlias> {
         self.log.lock().await.push("cancel");
         self.done_tx.send("cancel").unwrap();
         Ok(())
@@ -660,14 +663,14 @@ async fn rate_limited_wrapper_prioritizes_cancellations() {
 
     let cancel = {
         let b = broker.clone();
-        tokio::task::spawn(async move { b.cancel_order("ORD-X").await })
+        tokio::task::spawn(async move { b.cancel_order(&cancel_req("ORD-X")).await })
     };
     tokio::time::sleep(Duration::from_millis(10)).await;
 
     // Immediate kill-switch jumps everything, first token after drain.
     let now_verdict = {
         let b = broker.clone();
-        tokio::task::spawn(async move { b.cancel_order_now("ORD-X").await })
+        tokio::task::spawn(async move { b.cancel_order_now(&cancel_req("ORD-X")).await })
     };
 
     // Expected token-consumption order:
@@ -720,6 +723,23 @@ fn assert_refusal(err: BrokerError) -> RiskRefusal {
     }
 }
 
+fn cancel_req(order_id: &str) -> tantra_core::CancelRequest {
+    tantra_exec_core::cancel_by_order_id(
+        InstrumentId::try_new(Exchange::Nse, "TCS").unwrap(),
+        order_id,
+    )
+}
+
+fn modify_req(order_id: &str, price: Option<Price>) -> tantra_core::ModifyRequest {
+    let mut req = tantra_core::ModifyRequest::new(
+        InstrumentId::try_new(Exchange::Nse, "TCS").unwrap(),
+        AlgoId::new("algo"),
+    );
+    req.order_id = Some(tantra_core::VenueOrderId::new(order_id));
+    req.new_price = price;
+    req
+}
+
 fn new_price(p: &str) -> Option<Price> {
     Some(Price::from_rupees(p).unwrap())
 }
@@ -728,7 +748,7 @@ fn new_price(p: &str) -> Option<Price> {
 async fn modify_of_unknown_order_is_refused_fail_closed() {
     let (gated, _engine) = gated_registered();
     let err = gated
-        .modify_order("no-such-order", new_price("3001.00"), None)
+        .modify_order(&modify_req("no-such-order", new_price("3001.00")))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -746,7 +766,7 @@ async fn modify_after_global_halt_is_refused() {
         .unwrap();
     engine.with(|e| e.halt_global("kill", chrono::Utc::now()));
     let err = gated
-        .modify_order(&ack.order_id, new_price("3001.00"), None)
+        .modify_order(&modify_req(&ack.order_id, new_price("3001.00")))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -765,7 +785,7 @@ async fn modify_of_known_order_passes_the_gate_while_active() {
     // The mock adapter has no modify support: reaching the broker proves the
     // gate passed (the error is not a risk refusal).
     let err = gated
-        .modify_order(&ack.order_id, new_price("3001.00"), None)
+        .modify_order(&modify_req(&ack.order_id, new_price("3001.00")))
         .await
         .unwrap_err();
     assert!(!matches!(err, BrokerError::RiskRefusal(_)), "got {err:?}");
@@ -778,11 +798,11 @@ async fn modify_after_cancel_is_refused_as_unknown() {
         .place_order(limit_req("TCS", 10, "3000.00"))
         .await
         .unwrap();
-    BrokerExecutor::cancel_order(&gated, &ack.order_id)
+    BrokerExecutor::cancel_order(&gated, &cancel_req(&ack.order_id))
         .await
         .unwrap();
     let err = gated
-        .modify_order(&ack.order_id, new_price("3001.00"), None)
+        .modify_order(&modify_req(&ack.order_id, new_price("3001.00")))
         .await
         .unwrap_err();
     assert!(matches!(

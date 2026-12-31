@@ -556,6 +556,19 @@ impl PaperExchange {
         new_qty: Option<Quantity>,
         now: DateTime<Utc>,
     ) -> Result<(), ExchangeError> {
+        self.amend_order_full(broker_order_id, new_price, None, new_qty, now)
+    }
+
+    /// Like [`Self::amend_order`], additionally replacing the stop trigger of
+    /// `StopLoss` / `StopLimit` orders.
+    pub fn amend_order_full(
+        &mut self,
+        broker_order_id: &str,
+        new_price: Option<Price>,
+        new_trigger: Option<Price>,
+        new_qty: Option<Quantity>,
+        now: DateTime<Utc>,
+    ) -> Result<(), ExchangeError> {
         let (active, filled_qty) = {
             let working = self
                 .orders
@@ -580,6 +593,13 @@ impl PaperExchange {
                         trigger,
                         limit: price,
                     },
+                    other => other,
+                };
+            }
+            if let Some(trigger) = new_trigger {
+                working.order_type = match working.order_type {
+                    OrderType::StopLoss(_) => OrderType::StopLoss(trigger),
+                    OrderType::StopLimit { limit, .. } => OrderType::StopLimit { trigger, limit },
                     other => other,
                 };
             }

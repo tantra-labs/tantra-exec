@@ -29,8 +29,8 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use tantra_core::{
-    InstrumentId, Money, OrderAck, OrderRequest, OrderSide, OrderStatus, OrderType, Price,
-    Quantity, TimeInForce,
+    CancelRequest, InstrumentId, ModifyRequest, Money, OrderAck, OrderRequest, OrderSide,
+    OrderStatus, OrderType, OrderVariety, Price, Quantity, TimeInForce,
 };
 use tantra_exec_auth::tokens::SessionTokens;
 use tantra_exec_auth::{StaticTokenProvider, TokenProvider};
@@ -39,6 +39,7 @@ use tantra_exec_core::wire;
 use tantra_exec_core::{
     BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition, DecodedOrderTag,
     InstrumentSpec, OrderSnapshot, PositionSide, RateLimitedBroker, ValidatedOrder,
+    resolve_venue_order_id,
 };
 use tantra_exec_core::{Product, ProductCodes};
 
@@ -183,6 +184,17 @@ fn is_already_cancelled(err: &BrokerError) -> bool {
 
 /// Map a cancel failure: unknown orders become [`BrokerError::OrderNotFound`],
 /// everything else passes through.
+/// SmartAPI `variety` token for cancel/modify; defaults to `NORMAL`.
+fn angel_variety(variety: Option<OrderVariety>) -> Result<&'static str, BrokerError> {
+    match variety {
+        None | Some(OrderVariety::Regular) => Ok("NORMAL"),
+        Some(OrderVariety::Amo) => Ok("AMO"),
+        Some(other) => Err(BrokerError::InvalidRequest(format!(
+            "angelone does not support order variety {other:?} on cancel/modify"
+        ))),
+    }
+}
+
 fn map_cancel_error(order_id: &str, err: BrokerError) -> BrokerError {
     let not_found = match &err {
         BrokerError::Rejected(message) => {
@@ -748,8 +760,19 @@ impl BrokerExecutor for AngelOneExecutor {
         Ok(ack)
     }
 
-    async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {
-        let payload = serde_json::json!({ "variety": "NORMAL", "orderid": order_id });
+    async fn cancel_order(&self, req: &CancelRequest) -> Result<(), BrokerError> {
+        req.validate()
+            .map_err(|e| BrokerError::InvalidRequest(e.to_string()))?;
+        if req.leg.is_some() {
+            return Err(BrokerError::InvalidRequest(
+                "angelone cancel does not support the `leg` field".into(),
+            ));
+        }
+        let variety = angel_variety(req.variety)?;
+        let order_id =
+            resolve_venue_order_id(self, req.order_id.as_ref(), req.client_order_id).await?;
+        let order_id = order_id.as_str();
+        let payload = serde_json::json!({ "variety": variety, "orderid": order_id });
         match self
             .call(reqwest::Method::POST, CANCEL_ORDER_PATH, Some(payload))
             .await
@@ -760,17 +783,32 @@ impl BrokerExecutor for AngelOneExecutor {
         }
     }
 
-    async fn modify_order(
-        &self,
-        order_id: &str,
-        new_price: Option<Price>,
-        new_quantity: Option<Quantity>,
-    ) -> Result<OrderAck, BrokerError> {
-        if new_price.is_none() && new_quantity.is_none() {
+    async fn modify_order(&self, req: &ModifyRequest) -> Result<OrderAck, BrokerError> {
+        req.validate()
+            .map_err(|e| BrokerError::InvalidRequest(e.to_string()))?;
+        if req.leg.is_some() {
             return Err(BrokerError::InvalidRequest(
-                "angelone modify requires a new price and/or quantity".into(),
+                "angelone modify does not support the `leg` field".into(),
             ));
         }
+        if req.new_disclosed_qty.is_some() {
+            return Err(BrokerError::InvalidRequest(
+                "angelone modify does not support new_disclosed_qty".into(),
+            ));
+        }
+        let variety = angel_variety(req.variety)?;
+        let duration = match req.new_tif {
+            None | Some(TimeInForce::Day) => "DAY",
+            Some(TimeInForce::Ioc) => "IOC",
+            Some(other) => {
+                return Err(BrokerError::InvalidRequest(format!(
+                    "angelone modify does not support new_tif {other:?}"
+                )));
+            }
+        };
+        let order_id =
+            resolve_venue_order_id(self, req.order_id.as_ref(), req.client_order_id).await?;
+        let order_id = order_id.as_str();
         // Read-then-patch: reuse the current order legs, overriding the legs
         // being modified.
         let current = self
@@ -779,26 +817,26 @@ impl BrokerExecutor for AngelOneExecutor {
             .into_iter()
             .find(|snapshot| snapshot.order_id == order_id)
             .ok_or_else(|| BrokerError::OrderNotFound(order_id.to_string()))?;
-        let price = match new_price.or(current.price) {
+        let (eff_type, base_price, base_trigger) = match req.new_order_type {
+            Some(ot) => (ot, ot.limit_price(), ot.trigger_price()),
+            None => (current.order_type, current.price, current.trigger_price),
+        };
+        let new_price = req.new_price;
+        let new_quantity = req.new_qty;
+        let price = match new_price.or(base_price) {
             Some(p) => p,
             // A genuine zero price is only valid for MARKET orders.
-            None if matches!(
-                current.order_type,
-                OrderType::Market | OrderType::StopLoss(_)
-            ) =>
-            {
-                Price::ZERO
-            }
+            None if matches!(eff_type, OrderType::Market | OrderType::StopLoss(_)) => Price::ZERO,
             None => {
                 return Err(BrokerError::InvalidRequest(format!(
                     "angelone order {order_id} has no price to modify"
                 )));
             }
         };
-        let trigger = match current.trigger_price {
+        let trigger = match req.new_trigger_price.or(base_trigger) {
             Some(t) => t,
             None if matches!(
-                current.order_type,
+                eff_type,
                 OrderType::StopLoss(_) | OrderType::StopLimit { .. }
             ) =>
             {
@@ -824,9 +862,9 @@ impl BrokerExecutor for AngelOneExecutor {
             .unwrap_or_else(|| current.instrument.symbol().to_string());
 
         let payload = serde_json::json!({
-            "variety": "NORMAL",
+            "variety": variety,
             "orderid": order_id,
-            "ordertype": order_type_token(&current.order_type),
+            "ordertype": order_type_token(&eff_type),
             "producttype": product.require_token("angelone")?,
             "quantity": quantity_to_u32_exact(quantity.value())?,
             "price": format_fixed_exact(price.value(), 2)?,
@@ -834,7 +872,7 @@ impl BrokerExecutor for AngelOneExecutor {
             "tradingsymbol": current.instrument.symbol(),
             "symboltoken": symboltoken,
             "exchange": current.instrument.exchange().as_str(),
-            "duration": "DAY",
+            "duration": duration,
         });
         let data = self
             .call(reqwest::Method::POST, MODIFY_ORDER_PATH, Some(payload))
@@ -848,7 +886,9 @@ impl BrokerExecutor for AngelOneExecutor {
             })?;
         Ok(OrderAck::new(
             new_order_id,
-            uuid::Uuid::nil(),
+            req.client_order_id
+                .map(|c| c.as_uuid())
+                .unwrap_or_else(uuid::Uuid::nil),
             OrderStatus::New,
             Utc::now(),
         ))

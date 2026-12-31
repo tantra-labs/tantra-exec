@@ -9,8 +9,9 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use tantra_core::{
-    Decision, FillReport, InstrumentId, Money, OrderAck, OrderRequest, OrderSide, OrderStatus,
-    OrderType, Price, Quantity,
+    CancelRequest, ClientOrderId, Decision, FillReport, GttOrder, GttOrderSpec, InstrumentId,
+    MarginBreakdown, ModifyRequest, Money, OrderAck, OrderRequest, OrderSide, OrderStatus,
+    OrderType, PositionConvertRequest, Price, Quantity, VenueOrderId,
 };
 
 use crate::bracket::{
@@ -21,7 +22,10 @@ use crate::error::BrokerError;
 use crate::margin::BasketMarginEstimate;
 use crate::order_norm::ValidatedOrder;
 use crate::tag::OrderTag;
-use crate::types::{BrokerHealth, BrokerMargins, BrokerPosition, BrokerTrade, OrderSnapshot};
+use crate::types::{
+    BrokerHealth, BrokerHolding, BrokerMargins, BrokerPosition, BrokerTrade, OrderSnapshot,
+    SessionHealth,
+};
 use tantra_core::Product;
 
 /// Gateway contract for native iceberg legging: `display` must divide the
@@ -51,6 +55,77 @@ pub fn validate_native_legs(
     }
     legs.to_u32()
         .ok_or_else(|| BrokerError::InvalidRequest("iceberg leg count overflows".into()))
+}
+
+/// Cancel request addressing a venue order id (all other fields unset).
+pub fn cancel_by_order_id(instrument: InstrumentId, order_id: impl Into<String>) -> CancelRequest {
+    CancelRequest {
+        instrument,
+        order_id: Some(VenueOrderId::new(order_id)),
+        client_order_id: None,
+        variety: None,
+        leg: None,
+        algo_id: None,
+        client_id: None,
+    }
+}
+
+/// Build a cancel request for a venue order id whose instrument the caller
+/// does not hold, by looking the order up in the broker order book.
+///
+/// # Errors
+/// [`BrokerError::OrderNotFound`] when the order is not in the book, or the
+/// book read failure.
+pub async fn cancel_request_from_book<E: BrokerExecutor + ?Sized>(
+    exec: &E,
+    order_id: &str,
+) -> Result<CancelRequest, BrokerError> {
+    let snapshot = exec
+        .fetch_order_book()
+        .await?
+        .into_iter()
+        .find(|snap| snap.order_id == order_id)
+        .ok_or_else(|| BrokerError::OrderNotFound(order_id.to_string()))?;
+    Ok(cancel_by_order_id(snapshot.instrument, order_id))
+}
+
+/// Modify request addressing a venue order id with optional new price and quantity.
+pub fn modify_by_order_id(
+    instrument: InstrumentId,
+    algo_id: tantra_core::AlgoId,
+    order_id: impl Into<String>,
+    new_price: Option<Price>,
+    new_qty: Option<Quantity>,
+) -> ModifyRequest {
+    let mut req = ModifyRequest::new(instrument, algo_id);
+    req.order_id = Some(VenueOrderId::new(order_id));
+    req.new_price = new_price;
+    req.new_qty = new_qty;
+    req
+}
+
+/// Resolve the venue order id of a cancel/modify request: `order_id` when set,
+/// otherwise a [`BrokerExecutor::find_by_client_order_id`] lookup.
+///
+/// # Errors
+/// [`BrokerError::InvalidRequest`] when neither id is set;
+/// [`BrokerError::OrderNotFound`] when the client id matches no order.
+pub async fn resolve_venue_order_id<E: BrokerExecutor + ?Sized>(
+    exec: &E,
+    order_id: Option<&VenueOrderId>,
+    client_order_id: Option<ClientOrderId>,
+) -> Result<String, BrokerError> {
+    match (order_id, client_order_id) {
+        (Some(id), _) => Ok(id.0.clone()),
+        (None, Some(cid)) => exec
+            .find_by_client_order_id(cid.as_uuid())
+            .await?
+            .map(|snap| snap.order_id)
+            .ok_or_else(|| BrokerError::OrderNotFound(cid.as_uuid().to_string())),
+        (None, None) => Err(BrokerError::InvalidRequest(
+            "request requires order_id or client_order_id".into(),
+        )),
+    }
 }
 
 /// Unified trait implemented by broker execution adapters (Zerodha, Upstox,
@@ -89,17 +164,17 @@ pub trait BrokerExecutor: Send + Sync {
         self.place_order(order.into_inner()).await
     }
 
-    /// Cancel an active order by broker order ID.
-    async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError>;
+    /// Cancel an active order. The adapter validates the request, resolves the
+    /// venue order id from `req.order_id` (or `req.client_order_id` via
+    /// [`BrokerExecutor::find_by_client_order_id`]) and uses `req.variety` to
+    /// select the venue cancel route.
+    async fn cancel_order(&self, req: &CancelRequest) -> Result<(), BrokerError>;
 
-    /// Modify an existing open order with updated price or quantity.
-    async fn modify_order(
-        &self,
-        order_id: &str,
-        new_price: Option<Price>,
-        new_quantity: Option<Quantity>,
-    ) -> Result<OrderAck, BrokerError> {
-        let _ = (order_id, new_price, new_quantity);
+    /// Modify an existing open order. Every `new_*` field the request sets is
+    /// sent; a field the adapter cannot send is refused with
+    /// [`BrokerError::InvalidRequest`] naming it, never silently dropped.
+    async fn modify_order(&self, req: &ModifyRequest) -> Result<OrderAck, BrokerError> {
+        let _ = req;
         Err(BrokerError::InvalidRequest(
             "modify_order is not implemented by this broker adapter".into(),
         ))
@@ -198,6 +273,103 @@ pub trait BrokerExecutor: Send + Sync {
         Err(BrokerError::InvalidRequest(
             "estimate_basket_margin is not implemented by this broker adapter".into(),
         ))
+    }
+
+    /// Cancel every open order of the account; returns the cancelled venue order ids.
+    async fn cancel_all_orders(&self) -> Result<Vec<String>, BrokerError> {
+        let _ = self;
+        Err(BrokerError::Unsupported {
+            capability: "cancel_all_orders",
+        })
+    }
+
+    /// Fetch demat holdings.
+    async fn fetch_holdings(&self) -> Result<Vec<BrokerHolding>, BrokerError> {
+        let _ = self;
+        Err(BrokerError::Unsupported {
+            capability: "fetch_holdings",
+        })
+    }
+
+    /// Fetch the broker's day trade book (all executions today).
+    async fn fetch_day_trades(&self) -> Result<Vec<BrokerTrade>, BrokerError> {
+        let _ = self;
+        Err(BrokerError::Unsupported {
+            capability: "fetch_day_trades",
+        })
+    }
+
+    /// Convert an open position between products (e.g. intraday to delivery).
+    async fn convert_position(&self, req: &PositionConvertRequest) -> Result<(), BrokerError> {
+        let _ = (self, req);
+        Err(BrokerError::Unsupported {
+            capability: "convert_position",
+        })
+    }
+
+    /// Estimate the margin a single order would block.
+    async fn estimate_order_margin(
+        &self,
+        req: &OrderRequest,
+    ) -> Result<MarginBreakdown, BrokerError> {
+        let _ = (self, req);
+        Err(BrokerError::Unsupported {
+            capability: "estimate_order_margin",
+        })
+    }
+
+    /// Place a good-till-triggered (GTT) order.
+    async fn place_gtt(&self, spec: &GttOrderSpec) -> Result<GttOrder, BrokerError> {
+        let _ = (self, spec);
+        Err(BrokerError::Unsupported {
+            capability: "place_gtt",
+        })
+    }
+
+    /// Replace the spec of an existing GTT order.
+    async fn modify_gtt(&self, id: &str, spec: &GttOrderSpec) -> Result<GttOrder, BrokerError> {
+        let _ = (self, id, spec);
+        Err(BrokerError::Unsupported {
+            capability: "modify_gtt",
+        })
+    }
+
+    /// Cancel a GTT order.
+    async fn cancel_gtt(&self, id: &str) -> Result<(), BrokerError> {
+        let _ = (self, id);
+        Err(BrokerError::Unsupported {
+            capability: "cancel_gtt",
+        })
+    }
+
+    /// List GTT orders.
+    async fn fetch_gtts(&self) -> Result<Vec<GttOrder>, BrokerError> {
+        let _ = self;
+        Err(BrokerError::Unsupported {
+            capability: "fetch_gtts",
+        })
+    }
+
+    /// Engage or release the broker-side kill switch.
+    async fn set_broker_kill_switch(&self, engaged: bool) -> Result<(), BrokerError> {
+        let _ = (self, engaged);
+        Err(BrokerError::Unsupported {
+            capability: "set_broker_kill_switch",
+        })
+    }
+
+    /// Classified session state derived from [`BrokerExecutor::health_check`]:
+    /// a valid probe is `Valid`, an invalid probe or an auth error is `Expired`,
+    /// anything else is `Inconclusive`.
+    async fn session_health(&self) -> SessionHealth {
+        match self.health_check().await {
+            Ok(h) if h.session_valid => SessionHealth::Valid,
+            Ok(_) => SessionHealth::Expired,
+            Err(BrokerError::Auth(_)) => SessionHealth::Expired,
+            Err(e) => SessionHealth::Inconclusive {
+                reason: e.to_string(),
+            },
+        }
     }
 
     /// Query the latest order status by broker order ID (polling fallback).
@@ -516,9 +688,15 @@ impl<E: BrokerExecutor> RiskGatedExecutor<E> {
     }
 
     /// Cancel an order and record cancellation in the risk engine for OTR tracking.
-    pub async fn cancel_order(&self, order_id: &str, algo_id: &str) -> Result<(), BrokerError> {
-        self.inner.cancel_order(order_id).await?;
-        self.resting_lock().remove(order_id);
+    pub async fn cancel_order(
+        &self,
+        req: &CancelRequest,
+        algo_id: &str,
+    ) -> Result<(), BrokerError> {
+        self.inner.cancel_order(req).await?;
+        if let Some(id) = &req.order_id {
+            self.resting_lock().remove(&id.0);
+        }
         self.risk_engine
             .with(|engine| engine.record_cancellation(algo_id, Utc::now()));
         Ok(())
@@ -550,19 +728,12 @@ impl<T: BrokerExecutor + ?Sized> BrokerExecutor for Arc<T> {
         (**self).place_validated_order(order).await
     }
 
-    async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {
-        (**self).cancel_order(order_id).await
+    async fn cancel_order(&self, req: &CancelRequest) -> Result<(), BrokerError> {
+        (**self).cancel_order(req).await
     }
 
-    async fn modify_order(
-        &self,
-        order_id: &str,
-        new_price: Option<Price>,
-        new_quantity: Option<Quantity>,
-    ) -> Result<OrderAck, BrokerError> {
-        (**self)
-            .modify_order(order_id, new_price, new_quantity)
-            .await
+    async fn modify_order(&self, req: &ModifyRequest) -> Result<OrderAck, BrokerError> {
+        (**self).modify_order(req).await
     }
 
     async fn submit_bracket(&self, spec: BracketOrderSpec) -> Result<BracketTicket, BrokerError> {
@@ -612,6 +783,53 @@ impl<T: BrokerExecutor + ?Sized> BrokerExecutor for Arc<T> {
         (**self).estimate_basket_margin(orders).await
     }
 
+    async fn cancel_all_orders(&self) -> Result<Vec<String>, BrokerError> {
+        (**self).cancel_all_orders().await
+    }
+
+    async fn fetch_holdings(&self) -> Result<Vec<BrokerHolding>, BrokerError> {
+        (**self).fetch_holdings().await
+    }
+
+    async fn fetch_day_trades(&self) -> Result<Vec<BrokerTrade>, BrokerError> {
+        (**self).fetch_day_trades().await
+    }
+
+    async fn convert_position(&self, req: &PositionConvertRequest) -> Result<(), BrokerError> {
+        (**self).convert_position(req).await
+    }
+
+    async fn estimate_order_margin(
+        &self,
+        req: &OrderRequest,
+    ) -> Result<MarginBreakdown, BrokerError> {
+        (**self).estimate_order_margin(req).await
+    }
+
+    async fn fetch_gtts(&self) -> Result<Vec<GttOrder>, BrokerError> {
+        (**self).fetch_gtts().await
+    }
+
+    async fn set_broker_kill_switch(&self, engaged: bool) -> Result<(), BrokerError> {
+        (**self).set_broker_kill_switch(engaged).await
+    }
+
+    async fn session_health(&self) -> SessionHealth {
+        (**self).session_health().await
+    }
+
+    async fn place_gtt(&self, spec: &GttOrderSpec) -> Result<GttOrder, BrokerError> {
+        (**self).place_gtt(spec).await
+    }
+
+    async fn modify_gtt(&self, id: &str, spec: &GttOrderSpec) -> Result<GttOrder, BrokerError> {
+        (**self).modify_gtt(id, spec).await
+    }
+
+    async fn cancel_gtt(&self, id: &str) -> Result<(), BrokerError> {
+        (**self).cancel_gtt(id).await
+    }
+
     async fn get_order_status(&self, order_id: &str) -> Result<OrderStatus, BrokerError> {
         (**self).get_order_status(order_id).await
     }
@@ -645,19 +863,18 @@ impl<E: BrokerExecutor> BrokerExecutor for RiskGatedExecutor<E> {
         self.place_order(order.into_inner()).await
     }
 
-    async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {
-        self.inner.cancel_order(order_id).await?;
-        self.resting_lock().remove(order_id);
+    async fn cancel_order(&self, req: &CancelRequest) -> Result<(), BrokerError> {
+        self.inner.cancel_order(req).await?;
+        if let Some(id) = &req.order_id {
+            self.resting_lock().remove(&id.0);
+        }
         Ok(())
     }
 
-    async fn modify_order(
-        &self,
-        order_id: &str,
-        new_price: Option<Price>,
-        new_quantity: Option<Quantity>,
-    ) -> Result<OrderAck, BrokerError> {
-        let known = self.resting_lock().get(order_id);
+    async fn modify_order(&self, req: &ModifyRequest) -> Result<OrderAck, BrokerError> {
+        let order_id =
+            resolve_venue_order_id(&self.inner, req.order_id.as_ref(), req.client_order_id).await?;
+        let known = self.resting_lock().get(&order_id);
         let Some((instrument, algo_id)) = known else {
             return Err(BrokerError::from(tantra_risk::RiskRefusal::InvalidOrder {
                 error: "modify refused: order unknown to the risk gate".into(),
@@ -665,8 +882,8 @@ impl<E: BrokerExecutor> BrokerExecutor for RiskGatedExecutor<E> {
         };
         let decision = Decision::ModifyOrder {
             instrument,
-            new_qty: new_quantity,
-            new_price,
+            new_qty: req.new_qty,
+            new_price: req.new_price,
             // Registered when the order was placed; the gate checks registration again.
             algo_id: tantra_core::AlgoId::new(algo_id),
             rationale: None,
@@ -676,9 +893,9 @@ impl<E: BrokerExecutor> BrokerExecutor for RiskGatedExecutor<E> {
                 .check_decision(&decision, Utc::now())
                 .map_err(BrokerError::from)
         })?;
-        self.inner
-            .modify_order(order_id, new_price, new_quantity)
-            .await
+        let mut forwarded = req.clone();
+        forwarded.order_id = Some(tantra_core::VenueOrderId::new(order_id));
+        self.inner.modify_order(&forwarded).await
     }
 
     async fn submit_bracket(&self, spec: BracketOrderSpec) -> Result<BracketTicket, BrokerError> {
@@ -755,6 +972,62 @@ impl<E: BrokerExecutor> BrokerExecutor for RiskGatedExecutor<E> {
         orders: &[OrderRequest],
     ) -> Result<BasketMarginEstimate, BrokerError> {
         self.inner.estimate_basket_margin(orders).await
+    }
+
+    async fn cancel_all_orders(&self) -> Result<Vec<String>, BrokerError> {
+        self.inner.cancel_all_orders().await
+    }
+
+    async fn fetch_holdings(&self) -> Result<Vec<BrokerHolding>, BrokerError> {
+        self.inner.fetch_holdings().await
+    }
+
+    async fn fetch_day_trades(&self) -> Result<Vec<BrokerTrade>, BrokerError> {
+        self.inner.fetch_day_trades().await
+    }
+
+    async fn convert_position(&self, req: &PositionConvertRequest) -> Result<(), BrokerError> {
+        self.inner.convert_position(req).await
+    }
+
+    async fn estimate_order_margin(
+        &self,
+        req: &OrderRequest,
+    ) -> Result<MarginBreakdown, BrokerError> {
+        self.inner.estimate_order_margin(req).await
+    }
+
+    async fn fetch_gtts(&self) -> Result<Vec<GttOrder>, BrokerError> {
+        self.inner.fetch_gtts().await
+    }
+
+    async fn set_broker_kill_switch(&self, engaged: bool) -> Result<(), BrokerError> {
+        self.inner.set_broker_kill_switch(engaged).await
+    }
+
+    async fn session_health(&self) -> SessionHealth {
+        self.inner.session_health().await
+    }
+
+    // GTT placement and modification create or alter future orders the risk gate
+    // cannot evaluate (no `Decision` models a triggered-later order), so they are
+    // refused rather than bypassing the gate. Cancelling only reduces exposure.
+    async fn place_gtt(&self, spec: &GttOrderSpec) -> Result<GttOrder, BrokerError> {
+        let _ = spec;
+        Err(BrokerError::Unsupported {
+            capability: "place_gtt (not risk-gated)",
+        })
+    }
+
+    async fn modify_gtt(&self, id: &str, spec: &GttOrderSpec) -> Result<GttOrder, BrokerError> {
+        let _ = (id, spec);
+        Err(BrokerError::Unsupported {
+            capability: "modify_gtt (not risk-gated)",
+        })
+    }
+
+    async fn cancel_gtt(&self, id: &str) -> Result<(), BrokerError> {
+        self.inner.cancel_gtt(id).await
     }
 
     async fn get_order_status(&self, order_id: &str) -> Result<OrderStatus, BrokerError> {
@@ -941,7 +1214,12 @@ impl BrokerExecutor for MockBrokerExecutor {
         Ok(ack)
     }
 
-    async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {
+    async fn cancel_order(&self, req: &CancelRequest) -> Result<(), BrokerError> {
+        let order_id = req
+            .order_id
+            .as_ref()
+            .map(|id| id.0.as_str())
+            .ok_or_else(|| BrokerError::InvalidRequest("cancel requires order_id".into()))?;
         if self.reject {
             return Err(BrokerError::Rejected(
                 "mock broker configured to reject cancellations".into(),

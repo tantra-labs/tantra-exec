@@ -44,8 +44,8 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use tantra_core::{
-    InstrumentId, Money, OrderAck, OrderRequest, OrderSide, OrderStatus, OrderType, Price,
-    Quantity, TimeInForce,
+    CancelRequest, InstrumentId, ModifyRequest, Money, OrderAck, OrderRequest, OrderSide,
+    OrderStatus, OrderType, Quantity, TimeInForce,
 };
 use tantra_exec_auth::{StaticTokenProvider, TokenProvider};
 use tantra_exec_core::BasketMarginEstimate;
@@ -54,7 +54,7 @@ use tantra_exec_core::wire;
 use tantra_exec_core::{
     BrokerError, BrokerExecutor, BrokerHealth, BrokerMargins, BrokerPosition, BrokerTrade,
     DecodedOrderTag, IcebergOrderExecutor, InstrumentSpec, OrderSnapshot, PositionSide, Product,
-    ProductCodes, RateLimitedBroker, ValidatedOrder,
+    ProductCodes, RateLimitedBroker, ValidatedOrder, resolve_venue_order_id,
 };
 
 /// Zerodha Kite Connect execution adapter.
@@ -343,6 +343,78 @@ impl ZerodhaExecutor {
         Ok(form)
     }
 
+    /// Build the Kite order-modify form from a [`ModifyRequest`]: price,
+    /// trigger price, quantity, order type, disclosed quantity and validity
+    /// (incl. TTL). The `leg` field has no Kite modify route and is refused.
+    pub fn build_modify_payload(
+        req: &ModifyRequest,
+        validity_ttl_minutes: Option<u32>,
+    ) -> Result<HashMap<&'static str, String>, BrokerError> {
+        req.validate()
+            .map_err(|e| BrokerError::InvalidRequest(e.to_string()))?;
+        if req.leg.is_some() {
+            return Err(BrokerError::InvalidRequest(
+                "zerodha modify does not support the `leg` field".into(),
+            ));
+        }
+        let mut form: HashMap<&'static str, String> = HashMap::new();
+        if let Some(ot) = req.new_order_type {
+            let (token, price, trigger) = match ot {
+                OrderType::Market => ("MARKET", None, None),
+                OrderType::Limit(p) => ("LIMIT", Some(p), None),
+                OrderType::StopLoss(t) => ("SL-M", None, Some(t)),
+                OrderType::StopLimit { trigger, limit } => ("SL", Some(limit), Some(trigger)),
+            };
+            form.insert("order_type", token.to_string());
+            if let Some(p) = price {
+                form.insert("price", format_fixed_exact(p.value(), 2)?);
+            }
+            if let Some(t) = trigger {
+                form.insert("trigger_price", format_fixed_exact(t.value(), 2)?);
+            }
+        }
+        if let Some(p) = req.new_price {
+            form.insert("price", format_fixed_exact(p.value(), 2)?);
+        }
+        if let Some(t) = req.new_trigger_price {
+            form.insert("trigger_price", format_fixed_exact(t.value(), 2)?);
+        }
+        if let Some(q) = req.new_qty {
+            form.insert("quantity", quantity_to_u32_exact(q.value())?.to_string());
+        }
+        if let Some(d) = req.new_disclosed_qty {
+            form.insert(
+                "disclosed_quantity",
+                quantity_to_u32_exact(d.value())?.to_string(),
+            );
+        }
+        if let Some(tif) = req.new_tif {
+            match tif {
+                TimeInForce::Day => {
+                    form.insert("validity", "DAY".to_string());
+                }
+                TimeInForce::Ioc => {
+                    form.insert("validity", "IOC".to_string());
+                }
+                TimeInForce::Gtc => {
+                    let ttl = validity_ttl_minutes.filter(|&m| m > 0).ok_or_else(|| {
+                        BrokerError::InvalidRequest(
+                            "new_tif Gtc on Zerodha requires explicit validity_ttl_minutes > 0"
+                                .into(),
+                        )
+                    })?;
+                    form.insert("validity", "TTL".to_string());
+                    form.insert("validity_ttl", ttl.to_string());
+                }
+                TimeInForce::Ttl { minutes } => {
+                    form.insert("validity", "TTL".to_string());
+                    form.insert("validity_ttl", minutes.to_string());
+                }
+            }
+        }
+        Ok(form)
+    }
+
     /// Build the Kite `/margins/basket` JSON body: one object per order with
     /// exact decimal prices (never routed through floating point).
     pub fn build_basket_margin_body(orders: &[OrderRequest]) -> Result<String, BrokerError> {
@@ -626,25 +698,17 @@ impl BrokerExecutor for ZerodhaExecutor {
         })
     }
 
-    async fn modify_order(
-        &self,
-        order_id: &str,
-        new_price: Option<Price>,
-        new_quantity: Option<Quantity>,
-    ) -> Result<OrderAck, BrokerError> {
-        let mut form: HashMap<&'static str, String> = HashMap::new();
-        if let Some(p) = new_price {
-            form.insert("price", format_fixed_exact(p.value(), 2)?);
+    async fn modify_order(&self, req: &ModifyRequest) -> Result<OrderAck, BrokerError> {
+        let mut form = Self::build_modify_payload(req, self.validity_ttl_minutes)?;
+        if req.new_qty.is_some() {
+            self.apply_mcx_contracts(req.instrument.clone(), &mut form)?;
         }
-        if let Some(q) = new_quantity {
-            form.insert("quantity", quantity_to_u32_exact(q.value())?.to_string());
-        }
-        if form.is_empty() {
-            return Err(BrokerError::InvalidRequest(
-                "modify_order requires a new price or quantity".into(),
-            ));
-        }
-        let variety = self.lookup_order_variety(order_id).await?;
+        let order_id =
+            resolve_venue_order_id(self, req.order_id.as_ref(), req.client_order_id).await?;
+        let variety = match req.variety {
+            Some(v) => mapping::kite_variety(v)?,
+            None => self.lookup_order_variety(&order_id).await?,
+        };
         let value = self
             .request_kite(
                 Method::PUT,
@@ -653,16 +717,32 @@ impl BrokerExecutor for ZerodhaExecutor {
             )
             .await?;
         let data: PlaceOrderData = Self::kite_data(value)?;
+        let client = req
+            .client_order_id
+            .map(|c| c.as_uuid())
+            .unwrap_or_else(uuid::Uuid::nil);
         Ok(OrderAck::new(
             data.order_id,
-            uuid::Uuid::nil(),
+            client,
             OrderStatus::New,
             Utc::now(),
         ))
     }
 
-    async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {
-        let variety = self.lookup_order_variety(order_id).await?;
+    async fn cancel_order(&self, req: &CancelRequest) -> Result<(), BrokerError> {
+        req.validate()
+            .map_err(|e| BrokerError::InvalidRequest(e.to_string()))?;
+        if req.leg.is_some() {
+            return Err(BrokerError::InvalidRequest(
+                "zerodha cancel does not support the `leg` field".into(),
+            ));
+        }
+        let order_id =
+            resolve_venue_order_id(self, req.order_id.as_ref(), req.client_order_id).await?;
+        let variety = match req.variety {
+            Some(v) => mapping::kite_variety(v)?,
+            None => self.lookup_order_variety(&order_id).await?,
+        };
         let path = format!("/orders/{variety}/{order_id}");
         let _ = self
             .request_kite(Method::DELETE, &path, KiteBody::Empty)

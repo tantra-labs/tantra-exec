@@ -49,11 +49,13 @@ async fn run_modify(row_extra: Value) -> (Result<(), BrokerError>, Logged) {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let executor = UpstoxExecutor::with_base_url("k", "t", &base);
     let r = executor
-        .modify_order(
+        .modify_order(&tantra_exec_core::modify_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            tantra_core::AlgoId::new("algo"),
             "240212000000081",
             Some(Price::from_rupees("1580.25").unwrap()),
             None,
-        )
+        ))
         .await
         .map(|_| ());
     (r, logged)

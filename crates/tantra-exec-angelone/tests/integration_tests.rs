@@ -38,7 +38,7 @@ impl BrokerExecutor for MockBrokerExecutor {
         ))
     }
 
-    async fn cancel_order(&self, _order_id: &str) -> Result<(), BrokerError> {
+    async fn cancel_order(&self, _req: &tantra_core::CancelRequest) -> Result<(), BrokerError> {
         Ok(())
     }
 

@@ -137,9 +137,10 @@ async fn modifications_and_cancellations_count_toward_otr() {
 
     router
         .route_modify(
-            &routed.ack.order_id,
-            Some(Price::from_rupees("501.00").unwrap()),
-            None,
+            &common::modify_req(
+                &routed.ack.order_id,
+                Some(Price::from_rupees("501.00").unwrap()),
+            ),
             Utc::now(),
         )
         .await
@@ -157,7 +158,7 @@ async fn modifications_and_cancellations_count_toward_otr() {
     );
 
     router
-        .route_cancel(&routed.ack.order_id, Utc::now())
+        .route_cancel(&common::cancel_req(&routed.ack.order_id), Utc::now())
         .await
         .unwrap();
     let ratio = router

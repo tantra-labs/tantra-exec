@@ -53,6 +53,13 @@ pub enum BrokerError {
     /// Local token-bucket rate limiter refused or exhausted the request.
     #[error("rate limiter exhausted: {0}")]
     RateLimited(String),
+
+    /// The adapter does not implement this capability (maps to HTTP 501).
+    #[error("capability not supported by this broker adapter: {capability}")]
+    Unsupported {
+        /// Name of the unsupported capability (the trait method).
+        capability: &'static str,
+    },
 }
 
 impl BrokerError {

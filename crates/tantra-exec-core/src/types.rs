@@ -161,6 +161,46 @@ impl BrokerHealth {
     }
 }
 
+/// Classified session state of a broker adapter, derived from a health probe.
+///
+/// Distinguishes a definitively expired session (re-login required) from an
+/// inconclusive probe (transport failure) so callers do not tear down a live session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SessionHealth {
+    /// Session is live and authenticated.
+    Valid,
+    /// Session is definitively expired or unauthenticated.
+    Expired,
+    /// The probe could not decide (transport failure, unimplemented probe).
+    Inconclusive {
+        /// Why the probe was inconclusive.
+        reason: String,
+    },
+}
+
+/// One demat holding as reported by the broker holdings book.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BrokerHolding {
+    /// Held instrument
+    pub instrument: InstrumentId,
+    /// ISIN, when reported
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isin: Option<String>,
+    /// Settled quantity
+    pub quantity: Quantity,
+    /// Quantity bought today and not yet settled (T+1)
+    pub t1_quantity: Quantity,
+    /// Average acquisition price
+    pub average_price: Price,
+    /// Last traded price, when reported
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_price: Option<Price>,
+    /// Quantity pledged as collateral, when reported
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collateral_quantity: Option<Quantity>,
+}
+
 /// One execution (trade) of an order as reported by the broker trade book.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BrokerTrade {

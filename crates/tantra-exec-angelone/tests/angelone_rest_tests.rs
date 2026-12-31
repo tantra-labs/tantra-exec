@@ -402,7 +402,10 @@ async fn cancel_order_success() {
     );
     let base_url = serve(app).await;
     executor(&base_url)
-        .cancel_order("260223110000001")
+        .cancel_order(&tantra_exec_core::cancel_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            "260223110000001",
+        ))
         .await
         .expect("cancel should succeed");
 }
@@ -417,7 +420,10 @@ async fn cancel_order_already_cancelled_is_idempotent() {
     );
     let base_url = serve(app).await;
     executor(&base_url)
-        .cancel_order("260223110000001")
+        .cancel_order(&tantra_exec_core::cancel_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            "260223110000001",
+        ))
         .await
         .expect("already-cancelled should be treated as success");
 }
@@ -431,7 +437,13 @@ async fn cancel_order_unknown_order_is_order_not_found() {
         }),
     );
     let base_url = serve(app).await;
-    let err = executor(&base_url).cancel_order("nope").await.unwrap_err();
+    let err = executor(&base_url)
+        .cancel_order(&tantra_exec_core::cancel_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            "nope",
+        ))
+        .await
+        .unwrap_err();
     assert!(matches!(err, BrokerError::OrderNotFound(_)), "got {err:?}");
 }
 
@@ -448,11 +460,13 @@ async fn modify_order_happy_path_reads_then_patches() {
     );
     let base_url = serve(app).await;
     let ack = executor(&base_url)
-        .modify_order(
+        .modify_order(&tantra_exec_core::modify_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            tantra_core::AlgoId::new("algo"),
             "260223110000001",
             Some(Price::from_rupees("1460.00").unwrap()),
             None,
-        )
+        ))
         .await
         .unwrap();
     assert_eq!(ack.order_id, "260223110000002");
@@ -464,7 +478,13 @@ async fn modify_order_with_no_changes_is_invalid_request() {
     let app = read_server();
     let base_url = serve(app).await;
     let err = executor(&base_url)
-        .modify_order("260223110000001", None, None)
+        .modify_order(&tantra_exec_core::modify_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            tantra_core::AlgoId::new("algo"),
+            "260223110000001",
+            None,
+            None,
+        ))
         .await
         .unwrap_err();
     assert!(matches!(err, BrokerError::InvalidRequest(_)), "got {err:?}");
@@ -620,7 +640,13 @@ async fn modify_limit_order_lacking_price_is_error() {
     );
     let base_url = serve(app).await;
     let r = executor(&base_url)
-        .modify_order("1", None, Some(Quantity::from_u64(5)))
+        .modify_order(&tantra_exec_core::modify_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            tantra_core::AlgoId::new("algo"),
+            "1",
+            None,
+            Some(Quantity::from_u64(5)),
+        ))
         .await;
     assert!(r.is_err());
 }
@@ -698,7 +724,13 @@ async fn modify_with_row(
         );
     let base_url = serve(app).await;
     let result = executor(&base_url)
-        .modify_order("1", Some(Price::from_rupees("101.00").unwrap()), None)
+        .modify_order(&tantra_exec_core::modify_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            tantra_core::AlgoId::new("algo"),
+            "1",
+            Some(Price::from_rupees("101.00").unwrap()),
+            None,
+        ))
         .await;
     let body = seen.lock().await.clone();
     (result, body)

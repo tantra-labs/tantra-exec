@@ -31,7 +31,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tantra_core::{OrderAck, OrderRequest, OrderStatus, Price, Quantity};
+use tantra_core::{
+    CancelRequest, GttOrder, GttOrderSpec, MarginBreakdown, ModifyRequest, OrderAck, OrderRequest,
+    OrderStatus, PositionConvertRequest, Price, Quantity,
+};
 use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
 use tracing::warn;
@@ -42,7 +45,10 @@ use crate::error::BrokerError;
 use crate::executor::BrokerExecutor;
 use crate::margin::BasketMarginEstimate;
 use crate::order_norm::ValidatedOrder;
-use crate::types::{BrokerHealth, BrokerMargins, BrokerPosition, BrokerTrade, OrderSnapshot};
+use crate::types::{
+    BrokerHealth, BrokerHolding, BrokerMargins, BrokerPosition, BrokerTrade, OrderSnapshot,
+    SessionHealth,
+};
 
 /// Bounded default wait duration for [`TokenBucketRateLimiter::acquire`].
 pub const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(5);
@@ -845,10 +851,10 @@ impl<E: BrokerExecutor> RateLimitedBroker<E> {
     }
 
     /// Kill-switch cancellation: jumps every queue at [`RequestPriority::Immediate`].
-    pub async fn cancel_order_now(&self, order_id: &str) -> Result<(), BrokerError> {
+    pub async fn cancel_order_now(&self, req: &CancelRequest) -> Result<(), BrokerError> {
         self.budget_for(RateClass::Order, RequestPriority::Immediate)
             .await?;
-        self.inner.cancel_order(order_id).await
+        self.inner.cancel_order(req).await
     }
 }
 
@@ -876,23 +882,16 @@ impl<E: BrokerExecutor> BrokerExecutor for RateLimitedBroker<E> {
         self.inner.place_validated_order(order).await
     }
 
-    async fn cancel_order(&self, order_id: &str) -> Result<(), BrokerError> {
+    async fn cancel_order(&self, req: &CancelRequest) -> Result<(), BrokerError> {
         self.budget_for(RateClass::Order, RequestPriority::High)
             .await?;
-        self.inner.cancel_order(order_id).await
+        self.inner.cancel_order(req).await
     }
 
-    async fn modify_order(
-        &self,
-        order_id: &str,
-        new_price: Option<Price>,
-        new_quantity: Option<Quantity>,
-    ) -> Result<OrderAck, BrokerError> {
+    async fn modify_order(&self, req: &ModifyRequest) -> Result<OrderAck, BrokerError> {
         self.budget_for(RateClass::Modify, RequestPriority::Normal)
             .await?;
-        self.inner
-            .modify_order(order_id, new_price, new_quantity)
-            .await
+        self.inner.modify_order(req).await
     }
 
     async fn submit_bracket(&self, spec: BracketOrderSpec) -> Result<BracketTicket, BrokerError> {
@@ -956,6 +955,73 @@ impl<E: BrokerExecutor> BrokerExecutor for RateLimitedBroker<E> {
         self.budget_for(RateClass::Read, RequestPriority::Low)
             .await?;
         self.inner.estimate_basket_margin(orders).await
+    }
+
+    async fn cancel_all_orders(&self) -> Result<Vec<String>, BrokerError> {
+        self.budget_for(RateClass::Order, RequestPriority::High)
+            .await?;
+        self.inner.cancel_all_orders().await
+    }
+
+    async fn fetch_holdings(&self) -> Result<Vec<BrokerHolding>, BrokerError> {
+        self.budget_for(RateClass::Read, RequestPriority::Low)
+            .await?;
+        self.inner.fetch_holdings().await
+    }
+
+    async fn fetch_day_trades(&self) -> Result<Vec<BrokerTrade>, BrokerError> {
+        self.budget_for(RateClass::Read, RequestPriority::Low)
+            .await?;
+        self.inner.fetch_day_trades().await
+    }
+
+    async fn convert_position(&self, req: &PositionConvertRequest) -> Result<(), BrokerError> {
+        self.budget_for(RateClass::Order, RequestPriority::Normal)
+            .await?;
+        self.inner.convert_position(req).await
+    }
+
+    async fn estimate_order_margin(
+        &self,
+        req: &OrderRequest,
+    ) -> Result<MarginBreakdown, BrokerError> {
+        self.budget_for(RateClass::Read, RequestPriority::Low)
+            .await?;
+        self.inner.estimate_order_margin(req).await
+    }
+
+    async fn place_gtt(&self, spec: &GttOrderSpec) -> Result<GttOrder, BrokerError> {
+        self.budget_for(RateClass::Order, RequestPriority::Normal)
+            .await?;
+        self.inner.place_gtt(spec).await
+    }
+
+    async fn modify_gtt(&self, id: &str, spec: &GttOrderSpec) -> Result<GttOrder, BrokerError> {
+        self.budget_for(RateClass::Modify, RequestPriority::Normal)
+            .await?;
+        self.inner.modify_gtt(id, spec).await
+    }
+
+    async fn cancel_gtt(&self, id: &str) -> Result<(), BrokerError> {
+        self.budget_for(RateClass::Order, RequestPriority::High)
+            .await?;
+        self.inner.cancel_gtt(id).await
+    }
+
+    async fn fetch_gtts(&self) -> Result<Vec<GttOrder>, BrokerError> {
+        self.budget_for(RateClass::Read, RequestPriority::Low)
+            .await?;
+        self.inner.fetch_gtts().await
+    }
+
+    async fn set_broker_kill_switch(&self, engaged: bool) -> Result<(), BrokerError> {
+        self.budget_for(RateClass::Order, RequestPriority::Immediate)
+            .await?;
+        self.inner.set_broker_kill_switch(engaged).await
+    }
+
+    async fn session_health(&self) -> SessionHealth {
+        self.inner.session_health().await
     }
 
     async fn get_order_status(&self, order_id: &str) -> Result<OrderStatus, BrokerError> {

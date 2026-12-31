@@ -249,7 +249,13 @@ async fn modify_and_cancel_hit_verb_route() {
     let req_price = Price::from_rupees("1990.55").unwrap();
     let req_qty = Quantity::from_u64(3);
     let ack = executor
-        .modify_order("201230000456789", Some(req_price), Some(req_qty))
+        .modify_order(&tantra_exec_core::modify_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            tantra_core::AlgoId::new("algo"),
+            "201230000456789",
+            Some(req_price),
+            Some(req_qty),
+        ))
         .await
         .expect("modify ack");
     assert_eq!(ack.order_id, "201230000456789");
@@ -270,7 +276,10 @@ async fn modify_and_cancel_hit_verb_route() {
     let base2 = spawn_mock(cancel_app).await;
     let cancel_executor = ZerodhaExecutor::with_base_url("k", "t", base2);
     cancel_executor
-        .cancel_order("220119000332528")
+        .cancel_order(&tantra_exec_core::cancel_by_order_id(
+            tantra_core::InstrumentId::try_new(tantra_core::Exchange::Nse, "SBIN").unwrap(),
+            "220119000332528",
+        ))
         .await
         .expect("cancel ok");
 }

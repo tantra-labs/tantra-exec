@@ -180,14 +180,12 @@ impl BrokerExecutor for MockReconcileBroker {
     async fn place_order(&self, _order: OrderRequest) -> Result<OrderAck, BrokerError> {
         unreachable!()
     }
-    async fn cancel_order(&self, _order_id: &str) -> Result<(), BrokerError> {
+    async fn cancel_order(&self, _req: &tantra_core::CancelRequest) -> Result<(), BrokerError> {
         unreachable!()
     }
     async fn modify_order(
         &self,
-        _order_id: &str,
-        _new_price: Option<Price>,
-        _new_quantity: Option<Quantity>,
+        _req: &tantra_core::ModifyRequest,
     ) -> Result<OrderAck, BrokerError> {
         unreachable!()
     }

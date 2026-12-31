@@ -155,7 +155,15 @@ pub async fn run_synthetic_iceberg(
         };
         let ack = executor.place_order(child).await?;
         let order_id = ack.order_id.clone();
-        let leg_state = await_leg_terminal(executor, stream, &order_id, leg_quantity, wait).await?;
+        let leg_state = await_leg_terminal(
+            executor,
+            stream,
+            &parent.instrument,
+            &order_id,
+            leg_quantity,
+            wait,
+        )
+        .await?;
         match leg_state {
             LegTerminal::Filled => {
                 outcome.filled_legs.push(order_id);
@@ -184,6 +192,7 @@ enum LegTerminal {
 async fn await_leg_terminal(
     executor: &dyn BrokerExecutor,
     stream: &mut dyn ExecutionStream,
+    instrument: &tantra_core::InstrumentId,
     order_id: &str,
     leg_quantity: Quantity,
     wait: Duration,
@@ -198,7 +207,12 @@ async fn await_leg_terminal(
                 // Pacing cancel: best effort once, then keep draining for the
                 // cancelled acknowledgement or any straggler fills.
                 if !cancel_requested {
-                    let _ = executor.cancel_order(order_id).await;
+                    let _ = executor
+                        .cancel_order(&tantra_exec_core::cancel_by_order_id(
+                            instrument.clone(),
+                            order_id,
+                        ))
+                        .await;
                     cancel_requested = true;
                     continue;
                 }

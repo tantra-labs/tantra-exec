@@ -202,7 +202,7 @@ async fn outcome_unknown_reconciles_existing_order_from_order_book() {
 
     // Ownership must be recorded so downstream modify/cancel target primary.
     router
-        .route_cancel(&routed.ack.order_id, Utc::now())
+        .route_cancel(&common::cancel_req(&routed.ack.order_id), Utc::now())
         .await
         .expect("cancel routes to reconciled owner");
     assert_eq!(primary.cancelled(), vec!["zero-delivery-1".to_string()]);
@@ -428,11 +428,17 @@ async fn modify_and_cancel_target_the_owning_account() {
         .unwrap();
 
     router
-        .route_modify(&routed.ack.order_id, None, None, Utc::now())
+        .route_modify(
+            &common::modify_req(
+                &routed.ack.order_id,
+                Some(tantra_core::Price::from_rupees("501.00").unwrap()),
+            ),
+            Utc::now(),
+        )
         .await
         .unwrap();
     router
-        .route_cancel(&routed.ack.order_id, Utc::now())
+        .route_cancel(&common::cancel_req(&routed.ack.order_id), Utc::now())
         .await
         .unwrap();
 
@@ -449,7 +455,13 @@ async fn modify_and_cancel_target_the_owning_account() {
     );
 
     let missing = router
-        .route_modify("never-routed-id", None, None, Utc::now())
+        .route_modify(
+            &common::modify_req(
+                "never-routed-id",
+                Some(tantra_core::Price::from_rupees("501.00").unwrap()),
+            ),
+            Utc::now(),
+        )
         .await
         .unwrap_err();
     assert!(
