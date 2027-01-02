@@ -49,7 +49,9 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
-use tantra_core::{CancelRequest, ModifyRequest, OrderAck, OrderRequest, Price};
+use tantra_core::{
+    BasketExecutionSequence, CancelRequest, ModifyRequest, OrderAck, OrderRequest, OrderSide, Price,
+};
 use tantra_exec_core::{
     BrokerError, BrokerExecutionEvent, BrokerExecutor, CorrelationKey, DecodedOrderTag,
     OrderCorrelationStore, Product,
@@ -763,4 +765,98 @@ impl ResilientRouter {
             }
         }
     }
+
+    /// Execute a multi-leg basket in wave order according to `sequence`:
+    /// - `SellFirstCashFreeing`: Wave 1 = `Sell` legs, Wave 2 = `Buy` legs.
+    /// - `BuyFirstMarginBenefit`: Wave 1 = `Buy` legs, Wave 2 = `Sell` legs.
+    /// - `ParallelBounded`: all legs in Wave 1.
+    ///
+    /// Fail-closed: if any leg in Wave 1 fails, Wave 2 is aborted immediately
+    /// and never dispatched.
+    pub async fn execute_basket(
+        &self,
+        legs: Vec<BasketOrderLeg>,
+        sequence: BasketExecutionSequence,
+        now: DateTime<Utc>,
+    ) -> Result<BasketExecutionReport, BasketExecutionError> {
+        let (wave1, wave2): (Vec<BasketOrderLeg>, Vec<BasketOrderLeg>) = match sequence {
+            BasketExecutionSequence::SellFirstCashFreeing => legs
+                .into_iter()
+                .partition(|l| l.request.side == OrderSide::Sell),
+            BasketExecutionSequence::BuyFirstMarginBenefit => legs
+                .into_iter()
+                .partition(|l| l.request.side == OrderSide::Buy),
+            BasketExecutionSequence::ParallelBounded => (legs, Vec::new()),
+        };
+
+        let mut wave1_acks = Vec::with_capacity(wave1.len());
+        for leg in wave1 {
+            match self.route_order(leg.request, leg.product, now).await {
+                Ok(ack) => wave1_acks.push(ack),
+                Err(error) => {
+                    return Err(BasketExecutionError {
+                        wave: 1,
+                        wave1_acks,
+                        wave2_acks: Vec::new(),
+                        aborted_wave2: !wave2.is_empty(),
+                        error,
+                    });
+                }
+            }
+        }
+
+        let mut wave2_acks = Vec::with_capacity(wave2.len());
+        for leg in wave2 {
+            match self.route_order(leg.request, leg.product, now).await {
+                Ok(ack) => wave2_acks.push(ack),
+                Err(error) => {
+                    return Err(BasketExecutionError {
+                        wave: 2,
+                        wave1_acks,
+                        wave2_acks,
+                        aborted_wave2: false,
+                        error,
+                    });
+                }
+            }
+        }
+
+        Ok(BasketExecutionReport {
+            wave1_acks,
+            wave2_acks,
+        })
+    }
+}
+
+/// One leg submitted to [`ResilientRouter::execute_basket`].
+#[derive(Debug, Clone)]
+pub struct BasketOrderLeg {
+    /// Canonical order request.
+    pub request: OrderRequest,
+    /// Product classification.
+    pub product: Product,
+}
+
+/// Successful multi-wave basket execution report.
+#[derive(Debug, Clone)]
+pub struct BasketExecutionReport {
+    /// Acknowledgements from Wave 1.
+    pub wave1_acks: Vec<RoutedAck>,
+    /// Acknowledgements from Wave 2.
+    pub wave2_acks: Vec<RoutedAck>,
+}
+
+/// Fail-closed error returned when a basket wave fails.
+#[derive(Debug)]
+pub struct BasketExecutionError {
+    /// Wave that failed (`1` or `2`).
+    pub wave: u8,
+    /// Wave 1 acks completed before failure.
+    pub wave1_acks: Vec<RoutedAck>,
+    /// Wave 2 acks completed before failure.
+    pub wave2_acks: Vec<RoutedAck>,
+    /// `true` if Wave 2 was aborted because Wave 1 failed.
+    pub aborted_wave2: bool,
+    /// Underlying broker error.
+    pub error: BrokerError,
 }

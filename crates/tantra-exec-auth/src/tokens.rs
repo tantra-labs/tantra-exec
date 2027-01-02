@@ -455,6 +455,7 @@ impl DailyRefreshScheduler {
             BrokerName::Zerodha,
             BrokerName::Upstox,
             BrokerName::AngelOne,
+            BrokerName::Dhan,
         ] {
             if self.manager.flow(broker).is_none() {
                 continue;

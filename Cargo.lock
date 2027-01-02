@@ -3145,6 +3145,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "tantra-exec-dhan"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "reqwest",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+ "serde_json",
+ "tantra-core",
+ "tantra-exec-auth",
+ "tantra-exec-core",
+ "tantra-exec-router",
+ "tantra-market-core",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "tantra-exec-paper"
 version = "0.1.0"
 dependencies = [

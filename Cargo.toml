@@ -8,6 +8,7 @@ members = [
   "crates/tantra-exec-zerodha",
   "crates/tantra-exec-upstox",
   "crates/tantra-exec-angelone",
+  "crates/tantra-exec-dhan",
   "crates/tantra-exec-paper",
 ]
 
@@ -34,6 +35,7 @@ tantra-exec-audit = { path = "crates/tantra-exec-audit" }
 tantra-exec-zerodha = { path = "crates/tantra-exec-zerodha" }
 tantra-exec-upstox = { path = "crates/tantra-exec-upstox" }
 tantra-exec-angelone = { path = "crates/tantra-exec-angelone" }
+tantra-exec-dhan = { path = "crates/tantra-exec-dhan" }
 tantra-exec-paper = { path = "crates/tantra-exec-paper" }
 
 # External dependencies ported from the honba-te workspace manifest.

@@ -1,0 +1,27 @@
+[package]
+name = "tantra-exec-dhan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DhanHQ v2 execution adapter: exact-decimal REST orders/super/forever, /v2/holdings, /v2/positions, /v2/fundlimit (availabelBalance resilience), /v2/margincalculator/multi, and wss://api-order-update.dhan.co"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+tantra-core.workspace = true
+tantra-market-core.workspace = true
+tantra-exec-auth.workspace = true
+tantra-exec-core.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+rust_decimal_macros.workspace = true
+tantra-exec-router.workspace = true

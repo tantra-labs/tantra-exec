@@ -22,6 +22,8 @@ pub enum BrokerName {
     Upstox,
     /// Angel One SmartAPI 2.0
     AngelOne,
+    /// DhanHQ v2
+    Dhan,
 }
 
 impl BrokerName {
@@ -29,9 +31,10 @@ impl BrokerName {
     /// - Zerodha: 06:00 IST
     /// - Upstox: 03:30 IST
     /// - Angel One: 05:00 IST
+    /// - Dhan: 06:00 IST
     pub const fn expiry_anchor_ist(self) -> (u32, u32) {
         match self {
-            Self::Zerodha => (6, 0),
+            Self::Zerodha | Self::Dhan => (6, 0),
             Self::Upstox => (3, 30),
             Self::AngelOne => (5, 0),
         }
@@ -56,12 +59,13 @@ impl BrokerName {
         expires_at.min(self.next_expiry_at(now))
     }
 
-    /// Canonical adapter identifier ("zerodha", "upstox", "angelone").
+    /// Canonical adapter identifier ("zerodha", "upstox", "angelone", "dhan").
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Zerodha => "zerodha",
             Self::Upstox => "upstox",
             Self::AngelOne => "angelone",
+            Self::Dhan => "dhan",
         }
     }
 
@@ -79,8 +83,9 @@ impl FromStr for BrokerName {
             "zerodha" | "kite" => Ok(Self::Zerodha),
             "upstox" => Ok(Self::Upstox),
             "angelone" | "angel" | "smartapi" => Ok(Self::AngelOne),
+            "dhan" | "dhanhq" => Ok(Self::Dhan),
             other => Err(AuthError::Config(format!(
-                "unknown broker name '{other}' (expected zerodha | upstox | angelone)"
+                "unknown broker name '{other}' (expected zerodha | upstox | angelone | dhan)"
             ))),
         }
     }

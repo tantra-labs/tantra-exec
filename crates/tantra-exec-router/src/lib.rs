@@ -20,6 +20,6 @@ pub use cost::BrokerCostModel;
 pub use health::{CircuitState, HealthConfig, HealthTracker};
 pub use otr::{OtrBalanceConfig, OtrLedger};
 pub use sor::{
-    BrokerRegistration, BrokerStatus, ParentChildOrder, RehydrateReport, ResilientRouter,
-    RoutePolicy, RoutedAck, SorConfig,
+    BasketExecutionError, BasketExecutionReport, BasketOrderLeg, BrokerRegistration, BrokerStatus,
+    ParentChildOrder, RehydrateReport, ResilientRouter, RoutePolicy, RoutedAck, SorConfig,
 };
