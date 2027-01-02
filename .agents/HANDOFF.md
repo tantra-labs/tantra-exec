@@ -1,11 +1,12 @@
 # HANDOFF — tantra-exec
 
-**Status** (2026-12-28): no open plans or gaps. Last work: session gateway, `InMemorySessionLease`, egress checks and supervised ticker (`dad177b`, root plan 0028); reconciled fills from the trade book (gap 0019); one audit sink (`06276e3`).
+**Status** (2027-01-02): plan `0006` and gaps `0021`/`0022` closed; only gap `0023` (root plan `0038` Wave R2) remains open. `DhanExecutor` covers orders, HTTP/1.1 Forever Orders (`/v2/forever/orders`), Super Orders (`/v2/super/orders`), single/basket margin calculators, fundlimit, holdings, positions/convert, day trades, kill switch, `RenewToken`, `setIP`, and `DH-904`/`DH-805` HTTP-401 rate-limit classification.
 **Repo**: `tantra-exec` · **Branch**: `main`
 
 ## Phase / Slice Status
 
-- Nothing in flight. Live broker connection is `tantra-runtime` gap 0053 (operator credentials).
+- **Done 2027-01-02 (plan 0006 / root plan 0037)**: `build_http1_client` in `tantra-exec-auth`, `DhanExecutor` complete (`cancel_all_orders`, `estimate_order_margin`, Forever/Super orders, `renew_token`, `set_static_ip`, `DH-904`/`805` ordering fix); closed `plan 0006` and gaps `0021`, `0022`.
+- **Open**: gap `0023` (`FileCredentialVault`, `BrokerCredentialSchema`, `tantra-exec-openalgo`).
 - `RiskGatedExecutor` lets reducing exits through after a daily-loss halt (`3560a60`), but live execution does not use it yet: `ExecutionActor::with_exec_stack` has no production caller (only tests).
 
 ## Decisions & Discoveries

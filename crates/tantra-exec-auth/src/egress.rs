@@ -13,12 +13,31 @@ pub fn build_http_client(
     config: &EgressConfig,
     timeout: Duration,
 ) -> Result<reqwest::Client, EgressError> {
+    build_http_client_inner(config, timeout, false)
+}
+
+/// Build an HTTP/1.1-only [`reqwest::Client`] enforcing [`EgressConfig`] and `timeout`.
+pub fn build_http1_client(
+    config: &EgressConfig,
+    timeout: Duration,
+) -> Result<reqwest::Client, EgressError> {
+    build_http_client_inner(config, timeout, true)
+}
+
+fn build_http_client_inner(
+    config: &EgressConfig,
+    timeout: Duration,
+    http1_only: bool,
+) -> Result<reqwest::Client, EgressError> {
     config.validate()?;
 
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .connect_timeout(timeout.min(Duration::from_secs(3)))
         .user_agent("tantra-exec/0.1");
+    if http1_only {
+        builder = builder.http1_only();
+    }
 
     if let Some(addr) = config.bind_addr {
         builder = builder.local_address(addr);

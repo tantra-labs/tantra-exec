@@ -23,9 +23,10 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tantra_core::{
-    CancelRequest, ClientOrderId, Exchange, InstrumentId, ModifyRequest, Money, OrderAck,
-    OrderRequest, OrderSide, OrderStatus, OrderType, OrderVariety, PositionConvertRequest, Price,
-    Quantity, SecretString,
+    CancelRequest, ClientOrderId, Exchange, GttOrder, GttOrderSpec, GttStatus, GttTriggerKind,
+    InstrumentId, MarginBreakdown, ModifyRequest, Money, OrderAck, OrderRequest, OrderSide,
+    OrderStatus, OrderType, OrderVariety, PositionConvertRequest, Price, Quantity, SecretString,
+    SuperOrderSpec, VenueOrderId,
 };
 use tantra_exec_auth::{StaticTokenProvider, TokenProvider};
 use tantra_exec_core::decimal::quantity_to_u32_exact;
@@ -196,6 +197,7 @@ pub struct DhanExecutor {
     token_provider: Arc<dyn TokenProvider>,
     security_ids: HashMap<InstrumentId, String>,
     client: reqwest::Client,
+    http1_client: reqwest::Client,
 }
 
 impl std::fmt::Debug for DhanExecutor {
@@ -225,12 +227,19 @@ impl DhanExecutor {
             std::time::Duration::from_secs(10),
         )
         .unwrap_or_else(|_| reqwest::Client::new());
+        // Pin Forever Orders (/v2/forever/orders) to HTTP/1.1 to avoid AWS ELB HTTP/2 301 bug.
+        let http1_client = tantra_exec_auth::build_http1_client(
+            &tantra_core::EgressConfig::default(),
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap_or_else(|_| client.clone());
         Self {
             client_id: client_id.into(),
             base_url: DHAN_API_BASE_URL.to_string(),
             token_provider,
             security_ids: HashMap::new(),
             client,
+            http1_client,
         }
     }
 
@@ -290,15 +299,117 @@ impl DhanExecutor {
         Ok(headers)
     }
 
+    /// Renew the rolling 24-hour DhanHQ v2 access token via `GET /v2/RenewToken`.
+    pub async fn renew_token(&self) -> Result<SecretString, BrokerError> {
+        let val = self
+            .request_json(Method::GET, "/v2/RenewToken", None)
+            .await?;
+        let token = val
+            .get("accessToken")
+            .or_else(|| val.get("token"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| BrokerError::Auth("dhan RenewToken missing accessToken".into()))?;
+        Ok(SecretString::new(token))
+    }
+
+    /// Bind static egress IP via `POST /v2/ip/setIP` (7-day lock per DhanHQ v2).
+    pub async fn set_static_ip(&self, ip: &str, ip_flag: &str) -> Result<(), BrokerError> {
+        let payload = json!({
+            "dhanClientId": self.client_id,
+            "ip": ip,
+            "ipFlag": ip_flag,
+        });
+        self.request_json(Method::POST, "/v2/ip/setIP", Some(payload))
+            .await?;
+        Ok(())
+    }
+
+    /// Place a DhanHQ v2 Super Order (`POST /v2/super/orders`).
+    pub async fn place_super_order(&self, spec: &SuperOrderSpec) -> Result<OrderAck, BrokerError> {
+        let qty_u32 = quantity_to_u32_exact(spec.entry.quantity.value())?;
+        let corr = encode_dhan_correlation_id(spec.entry.client_order_id.as_uuid());
+        let payload = json!({
+            "dhanClientId": self.client_id,
+            "correlationId": corr,
+            "transactionType": match spec.entry.side { OrderSide::Buy => "BUY", OrderSide::Sell => "SELL" },
+            "exchangeSegment": dhan_exchange_segment(spec.entry.instrument.exchange()),
+            "productType": dhan_product_type(spec.entry.product),
+            "orderType": dhan_order_type(spec.entry.order_type),
+            "securityId": self.security_id_for(&spec.entry.instrument),
+            "quantity": qty_u32,
+            "price": spec.entry.order_type.limit_price().map_or_else(|| "0".to_string(), |p| p.value().to_string()),
+            "targetPrice": spec.target_price.value().to_string(),
+            "stopLossPrice": spec.stop_loss_price.value().to_string(),
+            "trailingJump": spec.trailing_jump.map_or_else(|| "0".to_string(), |p| p.value().to_string()),
+        });
+        let val = self
+            .request_json(Method::POST, "/v2/super/orders", Some(payload))
+            .await?;
+        let order_id = val
+            .get("orderId")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+            .to_string();
+        let status = val
+            .get("orderStatus")
+            .and_then(Value::as_str)
+            .map(parse_dhan_status)
+            .unwrap_or(OrderStatus::PendingNew);
+        Ok(OrderAck {
+            order_id,
+            client_order_id: spec.entry.client_order_id,
+            exchange_order_id: None,
+            status,
+            timestamp: Utc::now(),
+            correlation_id: spec.entry.correlation_id,
+            client_id: spec.entry.client_id.clone(),
+            trace_context: spec.entry.trace_context,
+        })
+    }
+
+    /// Modify a leg of a DhanHQ v2 Super Order (`PUT /v2/super/orders/{id}`).
+    pub async fn modify_super_leg(
+        &self,
+        id: &str,
+        leg_name: &str,
+        new_price: Price,
+        new_qty: Option<Quantity>,
+    ) -> Result<(), BrokerError> {
+        let mut payload = serde_json::Map::new();
+        payload.insert("dhanClientId".into(), json!(self.client_id));
+        payload.insert("orderId".into(), json!(id));
+        payload.insert("legName".into(), json!(leg_name));
+        payload.insert("price".into(), json!(new_price.value().to_string()));
+        if let Some(q) = new_qty {
+            payload.insert("quantity".into(), json!(quantity_to_u32_exact(q.value())?));
+        }
+        let path = format!("/v2/super/orders/{id}");
+        self.request_json(Method::PUT, &path, Some(Value::Object(payload)))
+            .await?;
+        Ok(())
+    }
+
+    /// Cancel a leg of a DhanHQ v2 Super Order (`DELETE /v2/super/orders/{id}/{leg_name}`).
+    pub async fn cancel_super_leg(&self, id: &str, leg_name: &str) -> Result<(), BrokerError> {
+        let path = format!("/v2/super/orders/{id}/{leg_name}");
+        self.request_json(Method::DELETE, &path, None).await?;
+        Ok(())
+    }
+
     async fn request_json(
         &self,
         method: Method,
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, BrokerError> {
+        let client = if path.starts_with("/v2/forever") {
+            &self.http1_client
+        } else {
+            &self.client
+        };
         let url = format!("{}{}", self.base_url, path);
         let headers = self.auth_headers().await?;
-        let mut req = self.client.request(method, &url).headers(headers);
+        let mut req = client.request(method, &url).headers(headers);
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -315,13 +426,14 @@ impl DhanExecutor {
             .await
             .map_err(|e| BrokerError::Transport(e.to_string()))?;
 
-        if status.as_u16() == 401 {
-            return Err(BrokerError::Auth(format!("dhan 401 unauthorized: {text}")));
-        }
+        // Check DH-904 / DH-805 BEFORE 401: Dhan sends rate-limit errors on HTTP 401.
         if status.as_u16() == 429 || text.contains("DH-904") || text.contains("DH-805") {
             return Err(BrokerError::RateLimited(format!(
                 "dhan rate limit ({status}): {text}"
             )));
+        }
+        if status.as_u16() == 401 {
+            return Err(BrokerError::Auth(format!("dhan 401 unauthorized: {text}")));
         }
         if !status.is_success() {
             return Err(BrokerError::Rejected(format!("dhan HTTP {status}: {text}")));
@@ -753,5 +865,187 @@ impl BrokerExecutor for DhanExecutor {
         let path = format!("/v2/killswitch?killSwitchStatus={status}");
         self.request_json(Method::POST, &path, None).await?;
         Ok(())
+    }
+
+    async fn cancel_all_orders(&self) -> Result<Vec<String>, BrokerError> {
+        let book = self.fetch_order_book().await?;
+        let mut cancelled = Vec::new();
+        for row in book {
+            if !row.status.is_terminal() {
+                let path = format!("/v2/orders/{}", row.order_id);
+                if self.request_json(Method::DELETE, &path, None).await.is_ok() {
+                    cancelled.push(row.order_id);
+                }
+            }
+        }
+        Ok(cancelled)
+    }
+
+    async fn estimate_order_margin(
+        &self,
+        req: &OrderRequest,
+    ) -> Result<MarginBreakdown, BrokerError> {
+        let qty_u32 = quantity_to_u32_exact(req.quantity.value())?;
+        let payload = json!({
+            "dhanClientId": self.client_id,
+            "exchangeSegment": dhan_exchange_segment(req.instrument.exchange()),
+            "transactionType": match req.side { OrderSide::Buy => "BUY", OrderSide::Sell => "SELL" },
+            "quantity": qty_u32,
+            "productType": dhan_product_type(req.product),
+            "securityId": self.security_id_for(&req.instrument),
+            "price": req.order_type.limit_price().map_or_else(|| "0".to_string(), |p| p.value().to_string()),
+            "triggerPrice": req.order_type.trigger_price().map_or_else(|| "0".to_string(), |p| p.value().to_string()),
+        });
+        let val = self
+            .request_json(Method::POST, "/v2/margincalculator", Some(payload))
+            .await?;
+        let total = json_decimal(val.get("totalMargin")).unwrap_or(Decimal::ZERO);
+        let span = json_decimal(val.get("spanMargin")).unwrap_or(Decimal::ZERO);
+        let exposure = json_decimal(val.get("exposureMargin")).unwrap_or(Decimal::ZERO);
+        let hedge_benefit = json_decimal(val.get("hedgeBenefit")).unwrap_or(Decimal::ZERO);
+        Ok(MarginBreakdown {
+            initial: Money::inr(total.max(Decimal::ZERO)),
+            span: Money::inr(span.max(Decimal::ZERO)),
+            exposure: Money::inr(exposure.max(Decimal::ZERO)),
+            option_premium: Money::inr(Decimal::ZERO),
+            hedge_benefit: Money::inr(hedge_benefit.max(Decimal::ZERO)),
+            final_required: Money::inr((total - hedge_benefit).max(Decimal::ZERO)),
+        })
+    }
+
+    async fn place_gtt(&self, spec: &GttOrderSpec) -> Result<GttOrder, BrokerError> {
+        let leg = spec.legs.first().ok_or_else(|| {
+            BrokerError::InvalidRequest("GTT order requires at least one leg".into())
+        })?;
+        let qty_u32 = quantity_to_u32_exact(leg.quantity.value())?;
+        let order_flag = match spec.kind {
+            GttTriggerKind::Single => "SINGLE",
+            GttTriggerKind::Oco => "OCO",
+        };
+        let payload = json!({
+            "dhanClientId": self.client_id,
+            "orderFlag": order_flag,
+            "transactionType": match leg.side { OrderSide::Buy => "BUY", OrderSide::Sell => "SELL" },
+            "exchangeSegment": dhan_exchange_segment(spec.instrument.exchange()),
+            "productType": dhan_product_type(spec.product),
+            "orderType": dhan_order_type(leg.order_type),
+            "validity": "DAY",
+            "securityId": self.security_id_for(&spec.instrument),
+            "quantity": qty_u32,
+            "price": leg.order_type.limit_price().map_or_else(|| "0".to_string(), |p| p.value().to_string()),
+            "triggerPrice": leg.trigger_price.value().to_string(),
+        });
+        let val = self
+            .request_json(Method::POST, "/v2/forever/orders", Some(payload))
+            .await?;
+        let id = val
+            .get("orderId")
+            .and_then(Value::as_str)
+            .unwrap_or("pending");
+        Ok(GttOrder {
+            id: VenueOrderId::new(if id.is_empty() { "pending" } else { id }),
+            spec: spec.clone(),
+            status: GttStatus::Active,
+        })
+    }
+
+    async fn modify_gtt(&self, id: &str, spec: &GttOrderSpec) -> Result<GttOrder, BrokerError> {
+        let leg = spec.legs.first().ok_or_else(|| {
+            BrokerError::InvalidRequest("GTT modify requires at least one leg".into())
+        })?;
+        let qty_u32 = quantity_to_u32_exact(leg.quantity.value())?;
+        let order_flag = match spec.kind {
+            GttTriggerKind::Single => "SINGLE",
+            GttTriggerKind::Oco => "OCO",
+        };
+        let payload = json!({
+            "dhanClientId": self.client_id,
+            "orderId": id,
+            "orderFlag": order_flag,
+            "legName": "TARGET_LEG",
+            "quantity": qty_u32,
+            "price": leg.order_type.limit_price().map_or_else(|| "0".to_string(), |p| p.value().to_string()),
+            "triggerPrice": leg.trigger_price.value().to_string(),
+            "validity": "DAY",
+        });
+        let path = format!("/v2/forever/orders/{id}");
+        self.request_json(Method::PUT, &path, Some(payload)).await?;
+        Ok(GttOrder {
+            id: VenueOrderId::new(id),
+            spec: spec.clone(),
+            status: GttStatus::Active,
+        })
+    }
+
+    async fn cancel_gtt(&self, id: &str) -> Result<(), BrokerError> {
+        let path = format!("/v2/forever/orders/{id}");
+        self.request_json(Method::DELETE, &path, None).await?;
+        Ok(())
+    }
+
+    async fn fetch_gtts(&self) -> Result<Vec<GttOrder>, BrokerError> {
+        let val = self
+            .request_json(Method::GET, "/v2/forever/orders", None)
+            .await?;
+        let arr = val.as_array().cloned().unwrap_or_default();
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let id = item
+                .get("orderId")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let sym = item
+                .get("tradingSymbol")
+                .and_then(Value::as_str)
+                .unwrap_or("UNKNOWN");
+            let ex = parse_dhan_exchange(
+                item.get("exchangeSegment")
+                    .and_then(Value::as_str)
+                    .unwrap_or("NSE_EQ"),
+            );
+            let Ok(instrument) = InstrumentId::try_new(ex, sym) else {
+                continue;
+            };
+            let trigger_price =
+                Price::try_new(json_decimal(item.get("triggerPrice")).unwrap_or(Decimal::ONE))
+                    .unwrap_or(Price::ZERO);
+            let limit_price =
+                Price::try_new(json_decimal(item.get("price")).unwrap_or(Decimal::ONE))
+                    .unwrap_or(Price::ZERO);
+            let quantity =
+                Quantity::try_new(json_decimal(item.get("quantity")).unwrap_or(Decimal::ONE))
+                    .unwrap_or(Quantity::ZERO);
+            let side = match item.get("transactionType").and_then(Value::as_str) {
+                Some("SELL") => OrderSide::Sell,
+                _ => OrderSide::Buy,
+            };
+            let kind = match item.get("orderFlag").and_then(Value::as_str) {
+                Some("OCO") => GttTriggerKind::Oco,
+                _ => GttTriggerKind::Single,
+            };
+            let product = parse_dhan_product(
+                item.get("productType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("CNC"),
+            );
+            out.push(GttOrder {
+                id: VenueOrderId::new(id),
+                spec: GttOrderSpec {
+                    instrument,
+                    kind,
+                    legs: vec![tantra_core::GttLeg {
+                        side,
+                        quantity,
+                        trigger_price,
+                        order_type: OrderType::Limit(limit_price),
+                    }],
+                    product,
+                    algo_id: tantra_core::AlgoId::new("dhan-gtt"),
+                    client_id: None,
+                },
+                status: GttStatus::Active,
+            });
+        }
+        Ok(out)
     }
 }

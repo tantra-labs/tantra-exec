@@ -33,7 +33,9 @@ pub use credentials::{
     MemoryCredentialStore,
 };
 pub use edis::{CdslGateway, EdisEntry, EdisOutcome, EdisPreAuthorizer, EdisRequest, EdisStatus};
-pub use egress::{HttpEgressCheck, build_http_client, verify_egress_ip, verify_live_egress};
+pub use egress::{
+    HttpEgressCheck, build_http_client, build_http1_client, verify_egress_ip, verify_live_egress,
+};
 pub use error::AuthError;
 pub use gateway::{GatewayState, SessionGateway};
 pub use login::{
